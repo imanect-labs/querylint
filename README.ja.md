@@ -9,8 +9,7 @@ querylint は、アプリが PostgreSQL に送る SQL を **PostgreSQL 本体の
 データベースに繋がずに「その SQL が何をするか」を検査します。
 
 > **状態: 公開前（0.1 を準備中）。** 最初の検査群（テナント・認可のスコープ）は、実運用中のマルチテナントの
-> コードベース（SQL 約 950 本）のために作り、そこで検証しました。0.1 までに検査 ID・設定・メッセージは変わります。メッセージは今は日本語で、
-> 0.1 から英語が既定になります（日本語も引き続き選べます）。
+> コードベース（SQL 約 950 本）のために作り、そこで検証しました。0.1 までに設定や出力は変わる可能性があります。
 
 ## なぜ必要か
 
@@ -45,19 +44,28 @@ SELECT * FROM documents WHERE tenant_id = $1 OR id = $2    -- これも読める
 | sqlx（コンパイル時検査） | 型が合うか（本物のデータベースが要る） |
 | **querylint** | アプリ内の SQL が**何をするか**（認可のスコープ、今後さらに拡張）。データベース不要 |
 
-## 検査（現在: スコープ）
+## 検査
+
+検査にはそれぞれ変わらない ID（`<パック>/<名前>`）があります。重さは検査ごと・パックごとに設定でき、
+正当な例外は注記で外せます（[使い方](#使い方)）。
+
+| 規則 | 内容 |
+|---|---|
+| `syntax/parse-error` | PostgreSQL のパーサが受け付けない SQL |
+
+### スコープ（`scope/*`）
 
 スコープは設定で決めます。テナント（`tenant_id`）、テナント内の組織（`org`）など、「行が誰のものか」を
 表す列なら何でも扱えます。その列を持つ表がスコープ表になります。
 
 | 規則 | 内容 |
 |---|---|
-| S0 | 解析できない位置・構文（MERGE・LOCK・NATURAL JOIN・実表の列エイリアス・PL/pgSQL の本体）でスコープ表を参照している（fail-closed） |
-| S1 | スコープ表の参照に、トップレベルの `AND` の等式として `スコープ列 = <束縛済みの値>` が無い |
-| S2 | スコープ表への INSERT が、スコープ列に束縛済みの値を入れていない |
-| S3 | スコープ列を書き換えている（UPDATE の SET・ON CONFLICT DO UPDATE の SET） |
-| S4 | ON CONFLICT DO UPDATE の衝突対象にスコープ列が無い（別スコープの行を上書きし得る） |
-| S5 | スコープ表の TRUNCATE |
+| `scope/unsupported` | 解析できない位置・構文（MERGE・LOCK・NATURAL JOIN・実表の列エイリアス・PL/pgSQL の本体）でスコープ表を参照している（fail-closed） |
+| `scope/missing-predicate` | スコープ表の参照に、トップレベルの `AND` の等式として `スコープ列 = <束縛済みの値>` が無い |
+| `scope/insert-unbound` | スコープ表への INSERT が、スコープ列に束縛済みの値を入れていない |
+| `scope/column-write` | スコープ列を書き換えている（UPDATE の SET・ON CONFLICT DO UPDATE の SET） |
+| `scope/conflict-target` | ON CONFLICT DO UPDATE の衝突対象にスコープ列が無い（別スコープの行を上書きし得る） |
+| `scope/truncate` | スコープ表の TRUNCATE |
 
 **束縛済みの値**は、パラメータ（パラメータ側のキャストは可。`tenant_id::varchar(1)` のような列側のキャストは
 不可）、設定した関数（例 `current_tenant()`）、外側の階層で束縛済みの列（相関サブクエリ・LATERAL）、
@@ -81,6 +89,7 @@ querylint が示せるのは**条件があること**までです。`$1` に何�
 ```bash
 cargo install --git https://github.com/imanect-labs/querylint
 querylint --config querylint.toml
+#   --lang en|ja       出力の言語（既定: 設定の lang → 環境変数 LC_ALL / LANG → 英語）
 #   --all              ベースラインを無視して全指摘を出す（0 で終わる）
 #   --update-baseline  今の指摘でベースラインを書き直す
 #   --list-dynamic     静的に検査できない動的 SQL（format!・QueryBuilder）の位置を出す
@@ -92,9 +101,12 @@ querylint --config querylint.toml
   `PARTITION OF`・`LIKE`）。
 - **SQL** は `sqlx::query*` の第 1 引数（文字列リテラル・リテラルだけの `concat!`・`const`。`const` は Rust と
   同じく内側の定義を優先）から取り出します。`#[cfg(test)]`・`#[test]`・テスト用ファイルは飛ばします。
-- **例外**は明示します。呼び出しの直前 3 行以内に行コメント `// <allow_marker>: allow(<理由>)`（理由必須。
-  直前の別の呼び出しより上のコメントは数えない）。
-- **ベースライン**: 既存の指摘（ファイル・スコープ・規則・表・SQL の指紋）を記録し、CI は**新しい指摘**と、
+- **例外**は明示します。呼び出しの直前 3 行以内に、どの検査にも使える
+  `// querylint: allow(<規則 ID かパック名>[, ...]) <理由>` か、スコープの検査ならそのスコープの
+  `// <allow_marker>: allow(<理由>)` を書きます（理由必須。直前の別の呼び出しより上のコメントは数えない）。
+- **重さ**（`[rules]` で設定）: `error` は CI を落とし（ベースラインにあれば除く）、`warn` は毎回表示するが
+  落とさずベースラインにも入れない。`off` は検査しない。言語は設定の `lang = "ja"` か `--lang ja` で選べます。
+- **ベースライン**: 既存の `error` の指摘（ファイル・スコープ・規則・表・SQL の指紋）を記録し、CI は**新しい指摘**と、
   直したのに一覧に残っている指摘でだけ落ちます（ラチェット）。
 
 ## 既知の限界

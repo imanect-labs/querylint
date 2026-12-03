@@ -328,6 +328,23 @@ pub fn line_comments(src: &str) -> HashMap<usize, String> {
     out
 }
 
+/// `// querylint: allow(<rule>[, <rule>...]) <reason>` なら、外す規則（規則 ID かパック名）の一覧。
+/// 理由が空なら `None`（理由は必須）。
+pub fn querylint_allow(comment: &str) -> Option<Vec<String>> {
+    let comment = &comment[comment.find("//")?..];
+    let rest = &comment[comment.find("querylint")? + "querylint".len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix("allow(")?;
+    let close = rest.find(')')?;
+    let rules: Vec<String> = rest[..close]
+        .split(',')
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let reason = rest[close + 1..].trim();
+    (!rules.is_empty() && !reason.is_empty()).then_some(rules)
+}
+
 /// 行に `// <marker>: allow(<理由>)` があれば理由（空でないもの）。
 pub fn allow_reason<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
     let comment = &line[line.find("//")?..];
@@ -436,6 +453,21 @@ fn f() {
         assert!(!c.contains_key(&2));
         assert!(!c.contains_key(&3));
         assert_eq!(c.get(&4).map(String::as_str), Some("// ok"));
+    }
+
+    #[test]
+    fn querylint_allow_needs_rules_and_reason() {
+        assert_eq!(
+            querylint_allow("// querylint: allow(safety/delete-without-where, scope) GC job"),
+            Some(vec!["safety/delete-without-where".into(), "scope".into()])
+        );
+        assert_eq!(querylint_allow("// querylint: allow(scope)"), None);
+        assert_eq!(querylint_allow("// querylint: allow() reason"), None);
+        assert_eq!(querylint_allow("// tenant-sql: allow(x)"), None);
+        assert_eq!(
+            querylint_allow("x // querylint:allow(scope)  why "),
+            Some(vec!["scope".into()])
+        );
     }
 
     #[test]
