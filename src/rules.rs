@@ -24,6 +24,20 @@ pub enum Rule {
     ScopeConflictTarget,
     /// TRUNCATE of a scoped table.
     ScopeTruncate,
+    /// DELETE without WHERE.
+    SafetyDeleteWithoutWhere,
+    /// UPDATE without WHERE.
+    SafetyUpdateWithoutWhere,
+    /// TRUNCATE in application code.
+    SafetyTruncate,
+    /// DROP in application code.
+    SafetyDrop,
+    /// `= NULL` / `<> NULL` (never true), `NOT IN (..., NULL)` (never true).
+    CorrectnessNullComparison,
+    /// `NOT IN (SELECT ...)` over a column that may be NULL (returns no rows once a NULL appears).
+    CorrectnessNotInSubquery,
+    /// LIMIT / OFFSET without ORDER BY (which rows come back is unspecified).
+    CorrectnessLimitWithoutOrder,
 }
 
 impl Rule {
@@ -36,6 +50,13 @@ impl Rule {
         Rule::ScopeColumnWrite,
         Rule::ScopeConflictTarget,
         Rule::ScopeTruncate,
+        Rule::SafetyDeleteWithoutWhere,
+        Rule::SafetyUpdateWithoutWhere,
+        Rule::SafetyTruncate,
+        Rule::SafetyDrop,
+        Rule::CorrectnessNullComparison,
+        Rule::CorrectnessNotInSubquery,
+        Rule::CorrectnessLimitWithoutOrder,
     ];
 
     /// The stable identifier, e.g. `scope/missing-predicate`.
@@ -48,6 +69,13 @@ impl Rule {
             Rule::ScopeColumnWrite => "scope/column-write",
             Rule::ScopeConflictTarget => "scope/conflict-target",
             Rule::ScopeTruncate => "scope/truncate",
+            Rule::SafetyDeleteWithoutWhere => "safety/delete-without-where",
+            Rule::SafetyUpdateWithoutWhere => "safety/update-without-where",
+            Rule::SafetyTruncate => "safety/truncate",
+            Rule::SafetyDrop => "safety/drop",
+            Rule::CorrectnessNullComparison => "correctness/null-comparison",
+            Rule::CorrectnessNotInSubquery => "correctness/not-in-subquery",
+            Rule::CorrectnessLimitWithoutOrder => "correctness/limit-without-order",
         }
     }
 
@@ -68,7 +96,12 @@ impl Rule {
 
     /// The severity when the configuration does not say otherwise.
     pub fn default_severity(self) -> Severity {
-        Severity::Error
+        match self {
+            // Often intentional (`NOT IN` over a column that cannot be NULL in practice, a
+            // deliberately arbitrary row), so reported without failing by default.
+            Rule::CorrectnessNotInSubquery | Rule::CorrectnessLimitWithoutOrder => Severity::Warn,
+            _ => Severity::Error,
+        }
     }
 }
 
@@ -155,6 +188,7 @@ mod tests {
         assert_eq!(s.of(Rule::ScopeTruncate), Severity::Off);
         assert_eq!(s.of(Rule::ScopeMissingPredicate), Severity::Warn);
         assert_eq!(s.of(Rule::ParseError), Severity::Error);
+        assert_eq!(s.of(Rule::CorrectnessLimitWithoutOrder), Severity::Warn);
     }
 
     #[test]

@@ -43,7 +43,7 @@ scope column equals a bound parameter, or it reports the query.
 | SQLFluff, sqruff | How SQL is written (style, formatting) |
 | squawk | Whether migrations are safe to run (locks, rewrites) |
 | sqlx (compile-time checks) | Whether queries type-check, against a live database |
-| **querylint** | What queries **mean** (authorization scope, and more to come), offline, from app code |
+| **querylint** | What queries **mean** (authorization scope, accidents, silent wrong results), offline, from app code |
 
 ## Rules
 
@@ -76,12 +76,31 @@ derived table that only outputs bound values. Recursive CTEs are judged by a gre
 What querylint proves is that **the condition exists**. It does not know what your application binds
 to `$1`; enforce that at runtime (for example with PostgreSQL row-level security).
 
+### Safety pack (`safety/*`)
+
+Accidents that are independent of tenancy.
+
+| Rule | What it reports | Default |
+|---|---|---|
+| `safety/delete-without-where` | `DELETE` without `WHERE` (every row is deleted) | error |
+| `safety/update-without-where` | `UPDATE` without `WHERE` (every row is changed) | error |
+| `safety/truncate` | `TRUNCATE` in application code | error |
+| `safety/drop` | `DROP` in application code | error |
+
+### Correctness pack (`correctness/*`)
+
+Queries that run but silently return wrong results.
+
+| Rule | What it reports | Default |
+|---|---|---|
+| `correctness/null-comparison` | `x = NULL`, `x <> NULL`, `x NOT IN (..., NULL)`: never true | error |
+| `correctness/not-in-subquery` | `NOT IN (SELECT col ...)` unless `col` is known `NOT NULL` (from the schema, or an `IS NOT NULL` condition): one NULL makes it return no rows | warn |
+| `correctness/limit-without-order` | A top-level `LIMIT` / `OFFSET` without `ORDER BY` (`LIMIT 1` alone and `FOR UPDATE` queues excepted) | warn |
+
 ## Planned rule packs
 
 | Pack | Example | What goes wrong |
 |---|---|---|
-| safety | `UPDATE` / `DELETE` without `WHERE`, `TRUNCATE` / `DROP` in app code | every row is changed or deleted |
-| correctness | `x = NULL`, `NOT IN (SELECT ...)` over a nullable column, `LIMIT` without `ORDER BY` | silently wrong results |
 | schema | unknown tables / columns, INSERT missing a `NOT NULL` column | errors only in production |
 | performance | filtering on unindexed columns, `LIKE '%x'`, wrapping an indexed column in a function | slow queries |
 | injection | values formatted into SQL strings | SQL injection |

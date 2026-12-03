@@ -4,7 +4,7 @@
 //! `DROP COLUMN`, column/table renames, `DROP TABLE`, `PARTITION OF`, `LIKE`). Tables are not listed by hand, so
 //! new tables are checked automatically. Dynamic DDL inside `DO $$ … $$` cannot be read (supplement it via config if needed).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -33,6 +33,8 @@ pub struct ScopeSpec {
 #[derive(Debug, Clone, Default)]
 pub struct Schema {
     tables: BTreeMap<String, Vec<String>>,
+    /// Table name → columns known to be NOT NULL (NOT NULL, PRIMARY KEY, identity, serial).
+    not_null: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Schema {
@@ -47,6 +49,22 @@ impl Schema {
             push_unique(&mut cols, c.into().to_lowercase());
         }
         self.tables.insert(table.to_lowercase(), cols);
+    }
+
+    /// Marks a column NOT NULL (for tests and config).
+    pub fn set_not_null(&mut self, table: &str, column: &str) {
+        self.not_null
+            .entry(table.to_lowercase())
+            .or_default()
+            .insert(column.to_lowercase());
+    }
+
+    /// Whether the column is NOT NULL. `None` when the table or column is unknown.
+    pub fn is_not_null(&self, table: &str, column: &str) -> Option<bool> {
+        if self.has_column(table, column) != Some(true) {
+            return None;
+        }
+        Some(self.not_null.get(table).is_some_and(|c| c.contains(column)))
     }
 
     /// If the table is known, whether it has the column. `None` for unknown tables.
@@ -155,6 +173,7 @@ impl Schema {
                         .and_then(sval)
                     {
                         self.tables.remove(&name.to_lowercase());
+                        self.not_null.remove(&name.to_lowercase());
                     }
                 }
             }
@@ -167,33 +186,43 @@ impl Schema {
             return;
         };
         let mut cols: Vec<String> = Vec::new();
-        // PARTITION OF / INHERITS inherit the parent's columns.
+        let mut not_null: BTreeSet<String> = BTreeSet::new();
+        // PARTITION OF / INHERITS inherit the parent's columns (and their NOT NULL constraints).
         for parent in list(body, "inh_relations") {
             if let Some(p) = node_of(parent, "RangeVar").map(relname) {
                 for c in self.tables.get(&p).cloned().unwrap_or_default() {
                     push_unique(&mut cols, c);
                 }
+                not_null.extend(self.not_null.get(&p).cloned().unwrap_or_default());
             }
         }
         for elt in list(body, "table_elts") {
             match node(elt) {
                 Some(("ColumnDef", def)) => {
-                    push_unique(&mut cols, text(def, "colname").to_lowercase());
+                    let col = text(def, "colname").to_lowercase();
+                    if column_not_null(def) {
+                        not_null.insert(col.clone());
+                    }
+                    push_unique(&mut cols, col);
                 }
+                // LIKE always copies NOT NULL constraints.
                 Some(("TableLikeClause", like)) => {
                     if let Some(src) = field(like, "relation").map(relname) {
                         for c in self.tables.get(&src).cloned().unwrap_or_default() {
                             push_unique(&mut cols, c);
                         }
+                        not_null.extend(self.not_null.get(&src).cloned().unwrap_or_default());
                     }
                 }
+                Some(("Constraint", c)) => not_null.extend(primary_key_columns(c)),
                 _ => {}
             }
         }
-        let entry = self.tables.entry(name).or_default();
+        let entry = self.tables.entry(name.clone()).or_default();
         for c in cols {
             push_unique(entry, c);
         }
+        self.not_null.entry(name).or_default().extend(not_null);
     }
 
     fn alter(&mut self, body: &Value) {
@@ -208,13 +237,32 @@ impl Schema {
                 ast::AT_ADD_COLUMN => {
                     if let Some(def) = field(cmd, "def").and_then(|d| node_of(d, "ColumnDef")) {
                         let col = text(def, "colname").to_lowercase();
+                        if column_not_null(def) {
+                            self.set_not_null(&name, &col);
+                        }
                         push_unique(self.tables.entry(name.clone()).or_default(), col);
                     }
                 }
                 ast::AT_DROP_COLUMN => {
+                    let gone = text(cmd, "name").to_lowercase();
                     if let Some(cols) = self.tables.get_mut(&name) {
-                        let gone = text(cmd, "name").to_lowercase();
                         cols.retain(|c| *c != gone);
+                    }
+                    if let Some(nn) = self.not_null.get_mut(&name) {
+                        nn.remove(&gone);
+                    }
+                }
+                ast::AT_SET_NOT_NULL => self.set_not_null(&name, &text(cmd, "name").to_lowercase()),
+                ast::AT_DROP_NOT_NULL => {
+                    if let Some(nn) = self.not_null.get_mut(&name) {
+                        nn.remove(&text(cmd, "name").to_lowercase());
+                    }
+                }
+                ast::AT_ADD_CONSTRAINT => {
+                    if let Some(c) = field(cmd, "def").and_then(|d| node_of(d, "Constraint")) {
+                        for col in primary_key_columns(c) {
+                            self.set_not_null(&name, &col);
+                        }
                     }
                 }
                 _ => {}
@@ -230,12 +278,20 @@ impl Schema {
         match int(body, "rename_type") {
             ast::OBJECT_TABLE => {
                 if let Some(cols) = self.tables.remove(&name) {
-                    self.tables.insert(new, cols);
+                    self.tables.insert(new.clone(), cols);
+                }
+                if let Some(nn) = self.not_null.remove(&name) {
+                    self.not_null.insert(new, nn);
                 }
             }
             ast::OBJECT_COLUMN => {
+                let old = text(body, "subname").to_lowercase();
+                if let Some(nn) = self.not_null.get_mut(&name) {
+                    if nn.remove(&old) {
+                        nn.insert(new.clone());
+                    }
+                }
                 if let Some(cols) = self.tables.get_mut(&name) {
-                    let old = text(body, "subname").to_lowercase();
                     if let Some(c) = cols.iter_mut().find(|c| **c == old) {
                         *c = new;
                     }
@@ -244,6 +300,41 @@ impl Schema {
             _ => {}
         }
     }
+}
+
+/// Whether a column definition makes the column NOT NULL: a NOT NULL, PRIMARY KEY or identity
+/// constraint, or a serial type.
+fn column_not_null(def: &Value) -> bool {
+    let constrained = list(def, "constraints").iter().any(|c| {
+        node_of(c, "Constraint").is_some_and(|c| {
+            matches!(
+                int(c, "contype"),
+                ast::CONSTR_NOTNULL | ast::CONSTR_IDENTITY | ast::CONSTR_PRIMARY
+            )
+        })
+    });
+    let serial = field(def, "type_name")
+        .and_then(|t| list(t, "names").last())
+        .and_then(sval)
+        .is_some_and(|t| {
+            matches!(
+                t.to_lowercase().as_str(),
+                "serial" | "bigserial" | "smallserial" | "serial2" | "serial4" | "serial8"
+            )
+        });
+    def.get("is_not_null").and_then(Value::as_bool) == Some(true) || constrained || serial
+}
+
+/// The columns of a table-level PRIMARY KEY constraint (empty for other constraints).
+fn primary_key_columns(c: &Value) -> Vec<String> {
+    if int(c, "contype") != ast::CONSTR_PRIMARY {
+        return Vec::new();
+    }
+    list(c, "keys")
+        .iter()
+        .filter_map(sval)
+        .map(str::to_lowercase)
+        .collect()
 }
 
 fn push_unique(cols: &mut Vec<String>, col: String) {
@@ -296,6 +387,37 @@ mod tests {
         assert_eq!(s.has_column("a", "tenant"), Some(true));
         assert_eq!(s.has_column("c", "x"), Some(false));
         assert_eq!(s.has_column("gone", "tenant_id"), None);
+    }
+
+    #[test]
+    fn not_null_tracking() {
+        let s = schema(
+            "CREATE TABLE a (id bigserial, k uuid PRIMARY KEY, n text NOT NULL, x text,
+                             g int GENERATED ALWAYS AS IDENTITY);
+             CREATE TABLE b (p int, q int, r int, PRIMARY KEY (p, q));
+             ALTER TABLE b ALTER COLUMN r SET NOT NULL, ALTER COLUMN q DROP NOT NULL;
+             ALTER TABLE a ADD COLUMN m text NOT NULL, ADD CONSTRAINT pk2 PRIMARY KEY (x);
+             ALTER TABLE a RENAME COLUMN n TO nn;
+             CREATE TABLE c (LIKE a);",
+        );
+        for (t, c, want) in [
+            ("a", "id", Some(true)),
+            ("a", "k", Some(true)),
+            ("a", "nn", Some(true)),
+            ("a", "x", Some(true)),
+            ("a", "g", Some(true)),
+            ("a", "m", Some(true)),
+            ("b", "p", Some(true)),
+            ("b", "q", Some(false)),
+            ("b", "r", Some(true)),
+            ("c", "nn", Some(true)),
+            ("a", "missing", None),
+            ("zz", "id", None),
+        ] {
+            assert_eq!(s.is_not_null(t, c), want, "{t}.{c}");
+        }
+        let s = schema("CREATE TABLE d (v text); ALTER TABLE d RENAME TO e;");
+        assert_eq!(s.is_not_null("e", "v"), Some(false));
     }
 
     #[test]
