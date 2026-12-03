@@ -144,8 +144,10 @@ tenants = "the tenant registry itself"
     `const`s (resolved lexically, like Rust). `#[cfg(test)]`, `#[test]` and test files are skipped.
   - `.sql` files (for example sqlc query files): every statement, split with PostgreSQL's own
     scanner. Files under `migrations` are schema, not queries, and are not linted. Use `$1`-style
-    placeholders; allow comments are SQL comments (`-- querylint: allow(<rule>) <reason>`), on the
-    lines above the statement or at the end of its first line.
+    placeholders; allow comments are SQL comments (`-- querylint: allow(<rule>) <reason>`, or
+    `/* ... */`), on the lines just above the statement or after its `;` on the same line. A
+    comment belongs to one statement only. A file PostgreSQL cannot split is reported as
+    `syntax/parse-error`.
 - **Exceptions** are explicit: a line comment within the three lines above the call, either
   `// querylint: allow(<rule or pack>[, ...]) <reason>` for any rule, or a scope's own
   `// <allow_marker>: allow(<reason>)` for that scope's rules. A reason is required, and comments

@@ -123,7 +123,8 @@ querylint --config querylint.toml
     同じく内側の定義を優先）。`#[cfg(test)]`・`#[test]`・テスト用ファイルは飛ばします。
   - `.sql` ファイル（sqlc のクエリファイルなど）: PostgreSQL のスキャナで文に分け、各文を検査します。
     `migrations` の下はスキーマなので検査しません。プレースホルダは `$1` 形式で書き、注記は SQL のコメント
-    （`-- querylint: allow(<規則>) <理由>`）を文の上の行か、文の最初の行の末尾に書きます。
+    （`-- querylint: allow(<規則>) <理由>` か `/* ... */`）を文のすぐ上の行か、文の `;` の後ろ（同じ行）に書きます。
+    1 つのコメントは 1 つの文にだけ効きます。PostgreSQL が文に分けられないファイルは `syntax/parse-error` になります。
   - `sources` には git の pathspec で `src/*.rs`・`queries/*.sql` のように並べます。
 - **例外**は明示します。呼び出しの直前 3 行以内に、どの検査にも使える
   `// querylint: allow(<規則 ID かパック名>[, ...]) <理由>` か、スコープの検査ならそのスコープの

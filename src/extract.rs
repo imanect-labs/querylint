@@ -328,15 +328,25 @@ pub fn line_comments(src: &str) -> HashMap<usize, String> {
     out
 }
 
-/// Where a comment starts on the line: `//` (Rust), `--` or `/*` (SQL).
-fn comment_start(line: &str) -> Option<usize> {
-    ["//", "--", "/*"].iter().filter_map(|p| line.find(p)).min()
+/// The comment on the line, from where it starts (`//` in Rust, `--` or `/*` in SQL), without a
+/// closing `*/` (so that `*/` is never taken for a reason).
+fn comment_body(line: &str) -> Option<&str> {
+    let start = ["//", "--", "/*"]
+        .iter()
+        .filter_map(|p| line.find(p))
+        .min()?;
+    let c = &line[start..];
+    Some(if c.starts_with("/*") {
+        c.trim_end().strip_suffix("*/").unwrap_or(c)
+    } else {
+        c
+    })
 }
 
 /// For `// querylint: allow(<rule>[, <rule>...]) <reason>`, the list of rules to suppress (rule IDs or pack names).
 /// `None` if the reason is empty (a reason is required).
 pub fn querylint_allow(comment: &str) -> Option<Vec<String>> {
-    let comment = &comment[comment_start(comment)?..];
+    let comment = comment_body(comment)?;
     let rest = &comment[comment.find("querylint")? + "querylint".len()..];
     let rest = rest.trim_start().strip_prefix(':')?.trim_start();
     let rest = rest.strip_prefix("allow(")?;
@@ -352,7 +362,7 @@ pub fn querylint_allow(comment: &str) -> Option<Vec<String>> {
 
 /// If the line has `// <marker>: allow(<reason>)`, the reason (non-empty).
 pub fn allow_reason<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
-    let comment = &line[comment_start(line)?..];
+    let comment = comment_body(line)?;
     let rest = &comment[comment.find(marker)? + marker.len()..];
     let rest = rest.trim_start().strip_prefix(':')?.trim_start();
     let rest = rest.strip_prefix("allow(")?;
@@ -476,6 +486,11 @@ fn f() {
         assert_eq!(
             allow_reason("/* tenant-sql: allow(gc) */", "tenant-sql"),
             Some("gc")
+        );
+        assert_eq!(querylint_allow("/* querylint: allow(safety) */"), None);
+        assert_eq!(
+            querylint_allow("/* querylint: allow(safety) purge */"),
+            Some(vec!["safety".into()])
         );
         assert_eq!(
             querylint_allow("x // querylint:allow(scope)  why "),

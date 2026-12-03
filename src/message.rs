@@ -337,8 +337,6 @@ pub enum Warning {
     DdlUnsplittable { file: String, error: String },
     /// A Rust source could not be parsed; it was skipped.
     Rust { file: String, error: String },
-    /// A `.sql` file could not be split into statements; it was skipped.
-    Sql { file: String, error: String },
 }
 
 impl Warning {
@@ -360,12 +358,6 @@ impl Warning {
             (Warning::Rust { file, error }, Ja) => {
                 format!("{file}: Rust ソースを読めない: {error}")
             }
-            (Warning::Sql { file, error }, En) => {
-                format!("{file}: cannot split the SQL file into statements: {error}")
-            }
-            (Warning::Sql { file, error }, Ja) => {
-                format!("{file}: SQL ファイルを文に分けられない: {error}")
-            }
         }
     }
 
@@ -377,7 +369,6 @@ impl Warning {
             Warning::Ddl { error, .. } => Warning::Ddl { file, error },
             Warning::DdlUnsplittable { error, .. } => Warning::DdlUnsplittable { file, error },
             Warning::Rust { error, .. } => Warning::Rust { file, error },
-            Warning::Sql { error, .. } => Warning::Sql { file, error },
         }
     }
 }
@@ -636,10 +627,6 @@ mod tests {
                 error: e(),
             },
             Warning::Rust {
-                file: String::new(),
-                error: e(),
-            },
-            Warning::Sql {
                 file: String::new(),
                 error: e(),
             },

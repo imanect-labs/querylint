@@ -123,6 +123,19 @@ allow_marker = "tenant-sql"
 }
 
 #[test]
+fn migrations_path_is_normalized() {
+    let repo = TempRepo::new("dotmig");
+    repo.write(
+        "migrations/001.sql",
+        "CREATE TABLE t (id int);\nDROP TABLE old;",
+    );
+    let cfg = Config::parse("migrations = \"./migrations/\"\nsources = [\"**/*.sql\"]\n").unwrap();
+    let r = scan(repo.root(), &cfg).unwrap();
+    assert_eq!(r.tables, 1);
+    assert_eq!((r.files, r.violations.len()), (0, 0), "{:?}", r.violations);
+}
+
+#[test]
 fn missing_migrations_dir_is_an_error() {
     let repo = TempRepo::new("nomig");
     let cfg = Config::parse(CONFIG).unwrap();
