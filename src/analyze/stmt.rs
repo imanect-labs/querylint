@@ -1,4 +1,4 @@
-//! 文ごとの解析（SELECT・INSERT・UPDATE・DELETE・TRUNCATE・WITH）。
+//! Per-statement analysis (SELECT, INSERT, UPDATE, DELETE, TRUNCATE, WITH).
 
 use serde_json::Value;
 
@@ -9,14 +9,14 @@ use crate::message::Msg;
 use crate::rules::Rule;
 use crate::schema::relname;
 
-/// 見えている CTE（名前と出力列）。
+/// Visible CTEs (name and output columns).
 #[derive(Debug, Clone)]
 pub(crate) struct Cte {
     name: String,
     cols: OutCols,
 }
 
-/// FROM の JOIN 1 つ分。`applies` はこの JOIN の条件（ON・USING）が効く参照。
+/// One JOIN in FROM. `applies` lists the references this JOIN's condition (ON, USING) applies to.
 struct JoinScope<'v> {
     quals: Option<&'v Value>,
     using: Vec<String>,
@@ -25,21 +25,21 @@ struct JoinScope<'v> {
     applies: Vec<usize>,
 }
 
-/// 階層を組み立てた結果のうち、参照の判定が済んでから辿る式（ON の中のサブクエリ等）。
+/// The part of the level-building result to walk after references are decided (subqueries inside ON, etc.).
 #[derive(Default)]
 struct Built<'v> {
     joins: Vec<JoinScope<'v>>,
     deferred: Vec<&'v Value>,
-    /// LATERAL サブクエリ（参照の番号, RangeSubselect）。同じ階層の参照を外側として見るので、
-    /// 参照の判定が済んでから解析する。
+    /// LATERAL subqueries (reference index, RangeSubselect). They see references in the same level as outer ones,
+    /// so they are analyzed after the references are decided.
     lateral: Vec<(usize, &'v Value)>,
 }
 
-/// 再帰 CTE の不動点計算の打ち切り回数（列数ぶん単調に減るので通常はすぐ収束する）。
+/// Iteration cap for the fixed-point computation of recursive CTEs (it decreases monotonically per column, so it normally converges quickly).
 const MAX_FIXPOINT: usize = 16;
 
 impl Analyzer<'_> {
-    /// `Node` で包まれた文を解析し、出力列（RETURNING・SELECT の列）を返す。
+    /// Analyzes a statement wrapped in `Node` and returns its output columns (RETURNING or SELECT columns).
     pub(super) fn statement(
         &mut self,
         stmt: &Value,
@@ -67,12 +67,12 @@ impl Analyzer<'_> {
                 None
             }
             "ExplainStmt" => self.statement(field(body, "query")?, parent, ctes),
-            // PL/pgSQL の本体は文字列なので中の SQL を検査できない（fail-closed）。
+            // The body of PL/pgSQL is a string, so the SQL inside cannot be checked (fail-closed).
             "DoStmt" | "CreateFunctionStmt" => {
                 self.report(Rule::ScopeUnsupported, "", None, Msg::PlpgsqlBody);
                 None
             }
-            // それ以外の文（DDL・LOCK・MERGE 等）は解析しない。スコープ表に触れていれば完全性検査が S0 にする。
+            // Other statements (DDL, LOCK, MERGE, etc.) are not analyzed. If they touch a scoped table, the completeness check reports S0.
             _ => None,
         }
     }
@@ -102,9 +102,9 @@ impl Analyzer<'_> {
         all
     }
 
-    /// CTE の本体。再帰 CTE は「自分の出力列は束縛済み」と仮定して解析し、仮定が保たれるまで弱める
-    /// （最大不動点）。非再帰部が束縛済みで、再帰部が束縛済みの行から束縛済みの行だけを作るなら、
-    /// 帰納法で全行が束縛済みになる。
+    /// Body of a CTE. A recursive CTE is analyzed assuming "its own output columns are bound", weakening the assumption until it holds
+    /// (greatest fixed point). If the non-recursive part is bound and the recursive part produces only bound rows from bound rows,
+    /// then by induction every row is bound.
     fn cte_body(
         &mut self,
         q: &Value,
@@ -151,7 +151,7 @@ impl Analyzer<'_> {
         let ctes = self.with_clause(body, parent, ctes);
         let op = int(body, "op");
         if op != ast::SETOP_NONE && op != 0 {
-            // larg / rarg は Node で包まれていない SelectStmt。
+            // larg / rarg are SelectStmts not wrapped in Node.
             let l = field(body, "larg").and_then(|b| self.select(b, parent, &ctes));
             let r = field(body, "rarg").and_then(|b| self.select(b, parent, &ctes));
             return combine(l, r);
@@ -180,7 +180,7 @@ impl Analyzer<'_> {
                 self.walk(v, &level, &ctes);
             }
         }
-        // FOR UPDATE OF x の x は FROM の参照名を指すだけ（新しい参照ではない）。
+        // The x in FOR UPDATE OF x just names a FROM reference (it is not a new reference).
         for lc in list(body, "locking_clause") {
             for r in node_of(lc, "LockingClause").map_or(&[][..], |l| list(l, "locked_rels")) {
                 if let Some(rv) = node_of(r, "RangeVar") {
@@ -253,9 +253,9 @@ impl Analyzer<'_> {
         self.returning(body, &target, &ctes)
     }
 
-    /// INSERT がスコープ列に束縛済みの値を入れているか（S2）。表がスコープ列を複数持つなら、列リストに
-    /// どれか 1 つ以上があり、列リストにあるものは全部束縛済みであること。入れた束縛済みのスコープ列を返す
-    /// （違反・スコープ表でないときは空）。
+    /// Whether the INSERT puts a bound value in the scope column (S2). If the table has several scope columns, at least one must be in
+    /// the column list, and every one in the column list must be bound. Returns the bound scope columns inserted
+    /// (empty on violation, or when it is not a scoped table).
     fn insert_values(
         &mut self,
         table: &str,
@@ -303,7 +303,7 @@ impl Analyzer<'_> {
         Vec::new()
     }
 
-    /// ON CONFLICT DO UPDATE の S3・S4。衝突しても別スコープの行を更新しないなら `true`。
+    /// S3 and S4 for ON CONFLICT DO UPDATE. `true` if a conflict never updates rows of another scope.
     fn on_conflict(
         &mut self,
         oc: &Value,
@@ -437,7 +437,7 @@ impl Analyzer<'_> {
         }
     }
 
-    /// FROM（と UPDATE / DELETE の対象）から階層を組み、スコープ表の各参照を判定する（S1）。
+    /// Builds the level from FROM (and the UPDATE / DELETE target) and decides each scoped-table reference (S1).
     fn build_level<'v, 'p>(
         &mut self,
         from: &'v [Value],
@@ -493,8 +493,8 @@ impl Analyzer<'_> {
                 .collect();
         }
         level.anchored = anchored;
-        // LATERAL は同じ階層の参照（判定済み）を外側として解析する。その出力列は、この階層の判定には
-        // 使わない（判定の後に分かるため＝その列に頼る条件は条件とみなさない・fail-closed）。
+        // LATERAL is analyzed with the same level's (already decided) references as outer. Its output columns are not used for this level's decision
+        // (they are known only after the decision, so conditions relying on them are not treated as conditions; fail-closed).
         for &(idx, rs) in &built.lateral {
             let cols = field(rs, "subquery").and_then(|q| self.statement(q, Some(&level), ctes));
             level.rels[idx].kind = RelKind::Derived {
@@ -546,8 +546,8 @@ impl Analyzer<'_> {
                         location: location(rv),
                     },
                     _ if schema.is_empty() || schema == "public" => {
-                        // 実表の列エイリアス（`AS p(a, b, tenant_id)`）は列の対応を変える。p.tenant_id が別の
-                        // 列を指し得るので、スコープ表なら解析しない（fail-closed）。
+                        // A column alias on a base table (`AS p(a, b, tenant_id)`) changes the column mapping. p.tenant_id may refer to a different
+                        // column, so a scoped table is not analyzed (fail-closed).
                         let renamed =
                             field(rv, "alias").is_some_and(|a| !list(a, "colnames").is_empty());
                         if renamed && !self.ctx.scope_cols(&table).is_empty() {
@@ -685,7 +685,7 @@ impl Analyzer<'_> {
         }
     }
 
-    /// 式の中のサブクエリ（`SubLink`）を探し、`level` を外側の階層として解析する。
+    /// Finds subqueries (`SubLink`) in an expression and analyzes them with `level` as the outer level.
     fn walk(&mut self, v: &Value, level: &Level<'_>, ctes: &[Cte]) {
         match v {
             Value::Object(m) => {
@@ -715,7 +715,7 @@ impl Analyzer<'_> {
         }
     }
 
-    /// SELECT の出力列（`*` は分かる範囲で展開する）。
+    /// Output columns of a SELECT (`*` is expanded as far as is known).
     fn outputs(&self, targets: &[Value], level: &Level<'_>) -> OutCols {
         let mut out = Vec::new();
         for t in targets {
@@ -723,7 +723,7 @@ impl Analyzer<'_> {
             let val = field(rt, "val");
             if let Some(star) = val.and_then(star_of) {
                 let idxs: Vec<usize> = match star {
-                    // USING の合流列は `*` の先頭に来るので、表の列順で並べると位置がずれる。
+                    // USING's merged columns come first in `*`, so ordering by table column order would misplace them.
                     Star::All if level.has_using => return None,
                     Star::All => (0..level.rels.len()).collect(),
                     Star::Of(q) => (0..level.rels.len())
@@ -764,7 +764,7 @@ impl Analyzer<'_> {
         }
     }
 
-    /// `VALUES (...), (...)` の出力列。どの行でもパラメータなら束縛済み。
+    /// Output columns of `VALUES (...), (...)`. Bound if every row has a parameter.
     fn values_outputs(&self, rows: &[Value], level: &Level<'_>) -> OutCols {
         let rows: Vec<&[Value]> = rows
             .iter()
@@ -802,7 +802,7 @@ fn alias_name(v: &Value) -> Option<String> {
     (!n.is_empty()).then(|| n.to_lowercase())
 }
 
-/// `AS x(a, b)` の列名で出力列を付け替える。
+/// Renames output columns with the column names in `AS x(a, b)`.
 fn rename_by_alias(cols: OutCols, v: &Value) -> OutCols {
     let names: Vec<String> = field(v, "alias")
         .and_then(|a| svals(list(a, "colnames")))
@@ -821,7 +821,7 @@ fn rename(cols: OutCols, names: &[String]) -> OutCols {
     Some(cols)
 }
 
-/// 集合演算の出力列。名前は左、束縛は両方で束縛済みのときだけ。
+/// Output columns of a set operation. Names come from the left; bound only when bound on both sides.
 fn combine(l: OutCols, r: OutCols) -> OutCols {
     let (l, r) = (l?, r?);
     if l.len() != r.len() {
@@ -838,13 +838,13 @@ fn combine(l: OutCols, r: OutCols) -> OutCols {
     )
 }
 
-/// ターゲットリストの `*`・`x.*`。
+/// `*` and `x.*` in a target list.
 enum Star {
     All,
     Of(String),
 }
 
-/// 式が `*` か `x.*` ならそれ。
+/// The expression, if it is `*` or `x.*`.
 fn star_of(val: &Value) -> Option<Star> {
     let cr = node_of(val, "ColumnRef")?;
     let fields = list(cr, "fields");

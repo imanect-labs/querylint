@@ -1,13 +1,13 @@
-//! 既存の指摘の一覧（ベースライン）。新しい指摘だけで落とし、直した指摘は一覧から消させる（ラチェット）。
+//! The list of existing findings (the baseline). Fails only on new findings, and requires fixed findings to be removed from the list (a ratchet).
 //!
-//! 指摘は（ファイル・スコープ・規則・表・SQL の指紋）で識別する。指紋は pg_query の fingerprint
-//! （空白・リテラル値・コメントの違いを無視する）なので、行がずれても同じ指摘とみなす。
+//! A finding is identified by (file, scope, rule, table, SQL fingerprint). The fingerprint is pg_query's fingerprint
+//! (which ignores differences in whitespace, literal values, and comments), so a finding is still the same when lines shift.
 
 use std::collections::BTreeMap;
 
 use crate::rules::Rule;
 
-/// 指摘の識別子。
+/// Identifier of a finding.
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -19,7 +19,7 @@ pub struct Entry {
     pub fingerprint: String,
 }
 
-/// ベースラインの形式の版。規則を ID（`scope/missing-predicate` 等）で持つのが 2。
+/// Version of the baseline format. Version 2 stores rules by ID (`scope/missing-predicate`, etc.).
 const VERSION: u32 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -28,7 +28,7 @@ struct File {
     entries: Vec<Entry>,
 }
 
-/// ベースラインを読む。
+/// Reads the baseline.
 pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
     let f: File =
         serde_json::from_str(text).map_err(|e| format!("cannot read the baseline: {e}"))?;
@@ -41,7 +41,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
     Ok(f.entries)
 }
 
-/// ベースラインを書く（並べ替えて、差分が読めるよう 1 行 1 件）。
+/// Writes the baseline (sorted, one entry per line so diffs are readable).
 pub fn render(entries: &[Entry]) -> Result<String, String> {
     let mut entries = entries.to_vec();
     entries.sort();
@@ -54,7 +54,7 @@ pub fn render(entries: &[Entry]) -> Result<String, String> {
     Ok(s)
 }
 
-/// （新しい指摘, ベースラインにあるのにもう出ない指摘）。重複は件数で比べる。
+/// (New findings, findings in the baseline that no longer occur). Duplicates are compared by count.
 pub fn diff(current: &[Entry], baseline: &[Entry]) -> (Vec<Entry>, Vec<Entry>) {
     let mut left: BTreeMap<&Entry, usize> = BTreeMap::new();
     for e in baseline {
@@ -74,7 +74,7 @@ pub fn diff(current: &[Entry], baseline: &[Entry]) -> (Vec<Entry>, Vec<Entry>) {
     (new, stale)
 }
 
-/// SQL の指紋。読めない SQL は FNV-1a（版をまたいで安定）で代える。
+/// Fingerprint of the SQL. Unparsable SQL falls back to FNV-1a (stable across versions).
 pub fn fingerprint(sql: &str) -> String {
     if let Ok(f) = pg_query::fingerprint(sql) {
         return f.hex;

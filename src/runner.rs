@@ -1,4 +1,4 @@
-//! 設定を読み、migration からスキーマを作り、ソースの SQL を全部検査する。
+//! Reads the config, builds the schema from migrations, and checks all SQL in the sources.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -11,22 +11,22 @@ use crate::message::{Lang, Warning};
 use crate::rules::{Rule, Severities, Severity};
 use crate::schema::{Schema, ScopeSpec};
 
-/// 設定ファイル（TOML）。パスはリポジトリのルートからの相対。
+/// Config file (TOML). Paths are relative to the repository root.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// migration（`*.sql`）のディレクトリ。ファイル名の順に適用する。
+    /// Directory of migrations (`*.sql`). Applied in file-name order.
     pub migrations: String,
-    /// 検査する Rust ソース（`git ls-files` の pathspec）。
+    /// Rust sources to check (a `git ls-files` pathspec).
     pub sources: Vec<String>,
-    /// テスト用のファイル（`tests/`・`tests.rs`・`*_tests.rs`・`tests_*`）を飛ばすか。
+    /// Whether to skip test files (`tests/`, `tests.rs`, `*_tests.rs`, `tests_*`).
     #[serde(default = "yes")]
     pub skip_test_files: bool,
-    /// ベースラインのファイル（無ければ全指摘で落とす）。
+    /// Baseline file (if absent, every finding fails).
     pub baseline: Option<String>,
-    /// 出力の言語（`en` / `ja`）。無ければ `--lang`・環境変数・英語の順。
+    /// Output language (`en` / `ja`). If absent, falls back to `--lang`, the environment variable, then English.
     pub lang: Option<Lang>,
-    /// 規則 ID かパック名 → 重さ（`off` / `warn` / `error`）。
+    /// Rule ID or pack name → severity (`off` / `warn` / `error`).
     #[serde(default)]
     pub rules: BTreeMap<String, Severity>,
     #[serde(default, rename = "scope")]
@@ -45,13 +45,13 @@ impl Config {
         Ok(c)
     }
 
-    /// `[rules]` の重さ（未知の規則名は `Err`）。
+    /// Severities from `[rules]` (`Err` for unknown rule names).
     pub fn severities(&self) -> Result<Severities, String> {
         Severities::new(self.rules.clone())
     }
 }
 
-/// 指摘 1 件（ソース上の位置つき）。
+/// A single finding (with its location in the source).
 #[derive(Debug, Clone)]
 pub struct Violation {
     pub path: String,
@@ -59,34 +59,34 @@ pub struct Violation {
     pub severity: Severity,
     pub finding: Finding,
     pub entry: Entry,
-    /// 指摘位置を含む SQL の 1 行。
+    /// The line of SQL containing the finding's location.
     pub snippet: String,
 }
 
-/// 検査結果。
+/// Check results.
 #[derive(Debug, Default)]
 pub struct Report {
     pub tables: usize,
-    /// スコープごとのスコープ表の数。
+    /// Number of scoped tables per scope.
     pub scoped: Vec<(String, usize)>,
     pub files: usize,
     pub sites: usize,
-    /// 動的 SQL の呼び出し（ファイル, 行）。
+    /// Dynamic SQL calls (file, line).
     pub dynamic: Vec<(String, usize)>,
-    /// 注記で外した指摘の数。
+    /// Number of findings suppressed by annotations.
     pub allowed: usize,
     pub violations: Vec<Violation>,
     pub warnings: Vec<Warning>,
 }
 
-/// 1 ファイルを検査するのに要るもの。
+/// What is needed to check one file.
 pub struct Checker<'a> {
     pub schema: &'a Schema,
     pub scopes: &'a [ScopeSpec],
     pub severities: &'a Severities,
 }
 
-/// migration からスキーマを作る。
+/// Builds the schema from migrations.
 pub fn load_schema(
     root: &Path,
     cfg: &Config,
@@ -111,7 +111,7 @@ pub fn load_schema(
     Ok(schema)
 }
 
-/// テスト用のファイルか（`tests/`・`tests.rs`・`*_tests.rs`・`tests_*`）。
+/// Whether the path is a test file (`tests/`, `tests.rs`, `*_tests.rs`, `tests_*`).
 pub fn is_test_path(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     path.contains("/tests/")
@@ -120,7 +120,7 @@ pub fn is_test_path(path: &str) -> bool {
         || name.starts_with("tests_")
 }
 
-/// リポジトリ全体を検査する。
+/// Checks the whole repository.
 pub fn scan(root: &Path, cfg: &Config) -> Result<Report, String> {
     let mut report = Report::default();
     let schema = load_schema(root, cfg, &mut report.warnings)?;
@@ -163,7 +163,7 @@ pub fn scan(root: &Path, cfg: &Config) -> Result<Report, String> {
     Ok(report)
 }
 
-/// 1 ファイルを検査して `report` に積む。
+/// Checks one file and appends the results to `report`.
 pub fn scan_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Report) {
     report.files += 1;
     let x = match extract(src) {
@@ -218,17 +218,17 @@ pub fn scan_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Repo
     }
 }
 
-/// その呼び出しの注記が指摘を外すか。注記は 2 通り:
+/// Whether an annotation on the call suppresses the finding. There are two kinds of annotation:
 ///
-/// - `// querylint: allow(<規則 ID かパック名>, ...) <理由>`（どの規則にも使える）
-/// - スコープの規則なら、そのスコープの `// <allow_marker>: allow(<理由>)`（SQL を読めない指摘は
-///   どのスコープの注記でも外せる）
+/// - `// querylint: allow(<rule ID or pack name>, ...) <reason>` (usable for any rule)
+/// - For scope rules, that scope's `// <allow_marker>: allow(<reason>)` (findings for unparsable SQL
+///   can be suppressed by any scope's annotation)
 ///
-/// 探すのは次の範囲だけ（別の呼び出しに付けた注記を拾わないよう、直前の呼び出しの行より上へは遡らない）:
+/// Only the following ranges are searched (never above the previous call's line, so annotations on another call are not picked up):
 ///
-/// - 呼び出しの直前 3 行から呼び出しの行まで
-/// - リテラルが呼び出しより後の行から始まるなら、呼び出しの行からリテラルの開始行まで
-/// - `const` を指すなら、その定義の直前 3 行から定義の行まで（その SQL 自体への注記）
+/// - From 3 lines before the call to the call's line
+/// - If the literal starts on a line after the call, from the call's line to the literal's starting line
+/// - If it refers to a `const`, from 3 lines before its definition to the definition's line (annotations on that SQL itself)
 fn allowed(
     comments: &HashMap<usize, String>,
     calls: &[usize],
@@ -249,7 +249,7 @@ fn allowed(
             || querylint_allow(comment)
                 .is_some_and(|rules| rules.iter().any(|r| finding.rule.matches(r)))
     };
-    // `line` より上で一番近い呼び出しの次の行（無ければ 1）。
+    // The line after the nearest call above `line` (1 if none).
     let floor = |line: usize| {
         calls
             .iter()
@@ -269,7 +269,7 @@ fn allowed(
         .any(|&(a, b)| (a.max(1)..=b).any(|n| comments.get(&n).is_some_and(|l| allows(l))))
 }
 
-/// 指摘のソース上の行と、その位置を含む SQL の 1 行。
+/// The source line of a finding, and the line of SQL containing its location.
 fn position(site: &SqlSite, loc: Option<usize>) -> (usize, String) {
     let Some(loc) = loc.filter(|&l| l <= site.sql.len() && site.sql.is_char_boundary(l)) else {
         let first = site
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn scan_file_reports_and_honours_allow() {
-        let src = "fn f() {\n    sqlx::query(\"SELECT id\\nFROM t WHERE id = $1\");\n    // tenant-sql: allow(横断の保守)\n    sqlx::query(\"DELETE FROM t\");\n    sqlx::query(&x);\n}\n";
+        let src = "fn f() {\n    sqlx::query(\"SELECT id\\nFROM t WHERE id = $1\");\n    // tenant-sql: allow(cross-tenant maintenance)\n    sqlx::query(\"DELETE FROM t\");\n    sqlx::query(&x);\n}\n";
         let r = default_scan("crates/a/src/x.rs", src);
         assert_eq!(r.sites, 2);
         assert_eq!(r.allowed, 1);
@@ -375,16 +375,16 @@ mod tests {
 
     #[test]
     fn allow_does_not_bleed_into_neighbouring_calls() {
-        // 注記は直後の呼び出しだけに効く。次の呼び出し・下の const を使う呼び出しには効かない。
+        // An annotation applies only to the call right after it, not to the next call or to calls using the const below.
         let src = "fn a() { sqlx::query(WIPE); }\nfn g() {\n    // tenant-sql: allow(GC)\n    sqlx::query(\"DELETE FROM t WHERE id = $1\");\n    sqlx::query(\"DELETE FROM t\");\n}\nconst WIPE: &str = \"DELETE FROM t\";\n";
         let r = default_scan("x.rs", src);
         assert_eq!(r.sites, 3);
         assert_eq!(r.allowed, 1, "{:?}", r.violations);
         let lines: Vec<usize> = r.violations.iter().map(|v| v.line).collect();
-        // const の指摘は SQL がある定義の行（7）に出す。
+        // A finding on a const is reported on the definition line holding the SQL (7).
         assert_eq!(lines, vec![7, 5]);
-        // const の定義に付けた注記はその const を使う呼び出しに効く。
-        let src = "fn a() { sqlx::query(WIPE); }\n// tenant-sql: allow(全テナントの掃除)\nconst WIPE: &str = \"DELETE FROM t\";\n";
+        // An annotation on a const definition applies to calls that use that const.
+        let src = "fn a() { sqlx::query(WIPE); }\n// tenant-sql: allow(cleanup across all tenants)\nconst WIPE: &str = \"DELETE FROM t\";\n";
         let r = default_scan("y.rs", src);
         assert_eq!((r.allowed, r.violations.len()), (1, 0));
     }
@@ -406,7 +406,7 @@ mod tests {
     fn severities_and_generic_allow() {
         let src = "fn f() {\n    sqlx::query(\"DELETE FROM t\");\n    // querylint: allow(scope/missing-predicate) nightly purge\n    sqlx::query(\"DELETE FROM t WHERE id = $1\");\n    // querylint: allow(scope)\n    sqlx::query(\"SELECT id FROM t\");\n}\n";
         let r = default_scan("a.rs", src);
-        // 理由の無い注記は効かない。
+        // An annotation without a reason has no effect.
         assert_eq!(r.allowed, 1);
         assert_eq!(r.violations.len(), 2);
         assert!(r.violations.iter().all(|v| v.severity == Severity::Error));

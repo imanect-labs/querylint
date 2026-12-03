@@ -1,23 +1,23 @@
-//! pg_query の構文木（protobuf を serde で JSON にしたもの）を読むための小さな道具。
+//! Small helpers for reading the pg_query syntax tree (protobuf serialized to JSON via serde).
 //!
-//! 構文木を型付きの protobuf ではなく JSON で辿るのは、**未知のノード型の中まで漏れなく降りられる**から。
-//! 検査の完全性（どこかに隠れたテーブル参照を見落とさない）は、全ノードを汎用に走査して確かめる
-//! （[`crate::analyze`] の完全性検査）。
+//! The tree is walked as JSON rather than as typed protobuf because that lets us **descend into unknown node types without missing anything**.
+//! Completeness of the check (never overlooking a table reference hidden somewhere) is verified by generically walking every node
+//! (the completeness check in [`crate::analyze`]).
 //!
-//! 形は 2 通りある:
-//! - `Node` で包まれたもの: `{"node": {"SelectStmt": {...}}}`
-//! - 型が決まっているフィールド: `{"relname": ..., "location": ...}`（`InsertStmt.relation` 等）
+//! Nodes come in two shapes:
+//! - Wrapped in `Node`: `{"node": {"SelectStmt": {...}}}`
+//! - Fields with a fixed type: `{"relname": ..., "location": ...}` (`InsertStmt.relation`, etc.)
 
 use serde_json::Value;
 
-/// `Node` ラッパを剥がして（種類, 中身）を返す。ラッパでなければ `None`。
+/// Unwraps a `Node` wrapper and returns (kind, contents). Returns `None` if it is not a wrapper.
 pub(crate) fn node(v: &Value) -> Option<(&str, &Value)> {
     let inner = v.get("node")?.as_object()?;
     let (kind, body) = inner.iter().next()?;
     Some((kind.as_str(), body))
 }
 
-/// `Node` ラッパの中身が `kind` ならその中身。
+/// The contents of a `Node` wrapper, if its kind is `kind`.
 pub(crate) fn node_of<'a>(v: &'a Value, kind: &str) -> Option<&'a Value> {
     match node(v) {
         Some((k, body)) if k == kind => Some(body),
@@ -25,45 +25,45 @@ pub(crate) fn node_of<'a>(v: &'a Value, kind: &str) -> Option<&'a Value> {
     }
 }
 
-/// 値が null でないフィールド。
+/// A field whose value is not null.
 pub(crate) fn field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     v.get(key).filter(|x| !x.is_null())
 }
 
-/// 配列フィールド（無ければ空）。
+/// An array field (empty if absent).
 pub(crate) fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v.get(key)
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
 }
 
-/// 整数フィールド（無ければ 0）。
+/// An integer field (0 if absent).
 pub(crate) fn int(v: &Value, key: &str) -> i64 {
     v.get(key).and_then(Value::as_i64).unwrap_or(0)
 }
 
-/// 文字列フィールド（無ければ空）。
+/// A string field (empty if absent).
 pub(crate) fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-/// `String` ノードの値。
+/// The value of a `String` node.
 pub(crate) fn sval(v: &Value) -> Option<&str> {
     node_of(v, "String")?.get("sval")?.as_str()
 }
 
-/// `String` ノードの並び（`ColumnRef.fields`・関数名・演算子名など）。`String` 以外が混じれば `None`。
+/// A sequence of `String` nodes (`ColumnRef.fields`, function names, operator names, etc.). `None` if anything other than `String` is mixed in.
 pub(crate) fn svals(items: &[Value]) -> Option<Vec<&str>> {
     items.iter().map(sval).collect()
 }
 
-/// 位置（SQL 文字列中のバイト位置）。無ければ `None`。
+/// The location (byte offset within the SQL string). `None` if absent.
 pub(crate) fn location(v: &Value) -> Option<usize> {
     let loc = v.get("location")?.as_i64()?;
     usize::try_from(loc).ok()
 }
 
-// pg_query（PostgreSQL 17）の列挙値。protobuf の定義（pg_query::protobuf）と一致させる。
+// Enum values of pg_query (PostgreSQL 17). Keep them in sync with the protobuf definitions (pg_query::protobuf).
 pub(crate) const BOOL_AND: i64 = 1;
 pub(crate) const AEXPR_OP: i64 = 1;
 pub(crate) const AEXPR_NOT_DISTINCT: i64 = 5;

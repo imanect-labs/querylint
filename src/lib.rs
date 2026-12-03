@@ -1,15 +1,15 @@
-//! SQL のスコープ条件（tenant・org 等）を、PostgreSQL の構文木で静的に検査するリンタ。
+//! A linter that statically checks SQL scope conditions (tenant, org, etc.) on the PostgreSQL syntax tree.
 //!
-//! 「`tenant_id` という文字列があるか」ではなく、**スコープ表の参照ごとに、スコープ列が束縛済みの値に
-//! 等しい行だけを返すことが構文から言えるか**を判定する（規則は [`analyze`]）。言えないものは
-//! fail-closed で指摘する。正当な例外は注記で外し、既存の指摘はベースラインに載せて新規分だけで落とす。
+//! Rather than asking "does the string `tenant_id` appear", it decides **whether the syntax shows that each reference to a scoped table
+//! returns only rows whose scope column equals a bound value** (rules in [`analyze`]). Anything that cannot be shown
+//! is reported fail-closed. Legitimate exceptions are suppressed with annotations; existing findings go in a baseline so only new ones fail.
 //!
-//! 構成:
-//! - [`schema`] — migration からスコープ表を導出する
-//! - [`analyze`] — SQL 1 本を判定する（言語に依存しない中核）
-//! - [`extract`] — Rust（sqlx）のソースから SQL を取り出す
-//! - [`baseline`] — 既存の指摘によるラチェット
-//! - [`runner`] — 設定を読んでリポジトリ全体を検査する
+//! Layout:
+//! - [`schema`] — derives scoped tables from migrations
+//! - [`analyze`] — checks a single SQL statement (the language-independent core)
+//! - [`extract`] — extracts SQL from Rust (sqlx) source
+//! - [`baseline`] — ratchet over existing findings
+//! - [`runner`] — reads the config and checks the whole repository
 
 pub mod analyze;
 mod ast;
