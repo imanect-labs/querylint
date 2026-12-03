@@ -50,6 +50,10 @@ pub enum Rule {
     PerformanceFunctionOnIndexedColumn,
     /// A table filtered only on columns that lead no index.
     PerformanceUnindexedFilter,
+    /// SQL built by interpolating values with `format!`.
+    InjectionFormatSql,
+    /// SQL built at runtime in another way (cannot be checked statically).
+    InjectionDynamicSql,
 }
 
 impl Rule {
@@ -75,6 +79,8 @@ impl Rule {
         Rule::PerformanceLeadingWildcardLike,
         Rule::PerformanceFunctionOnIndexedColumn,
         Rule::PerformanceUnindexedFilter,
+        Rule::InjectionFormatSql,
+        Rule::InjectionDynamicSql,
     ];
 
     /// The stable identifier, e.g. `scope/missing-predicate`.
@@ -100,6 +106,8 @@ impl Rule {
             Rule::PerformanceLeadingWildcardLike => "performance/leading-wildcard-like",
             Rule::PerformanceFunctionOnIndexedColumn => "performance/function-on-indexed-column",
             Rule::PerformanceUnindexedFilter => "performance/unindexed-filter",
+            Rule::InjectionFormatSql => "injection/format-sql",
+            Rule::InjectionDynamicSql => "injection/dynamic-sql",
         }
     }
 
@@ -128,7 +136,9 @@ impl Rule {
             | Rule::CorrectnessLimitWithoutOrder
             | Rule::PerformanceLeadingWildcardLike
             | Rule::PerformanceFunctionOnIndexedColumn
-            | Rule::PerformanceUnindexedFilter => Severity::Warn,
+            | Rule::PerformanceUnindexedFilter
+            // Dynamic SQL is often legitimate (a query builder with bind parameters).
+            | Rule::InjectionDynamicSql => Severity::Warn,
             _ => Severity::Error,
         }
     }

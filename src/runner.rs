@@ -6,8 +6,8 @@ use std::process::Command;
 
 use crate::analyze::{check, Finding};
 use crate::baseline::{fingerprint, Entry};
-use crate::extract::{allow_reason, extract, line_comments, querylint_allow, SqlSite};
-use crate::message::{Lang, Warning};
+use crate::extract::{allow_reason, extract, line_comments, querylint_allow, DynamicSite, SqlSite};
+use crate::message::{Lang, Msg, Warning};
 use crate::rules::{Rule, Severities, Severity};
 use crate::schema::{Schema, ScopeSpec};
 use crate::sqlfile;
@@ -198,15 +198,36 @@ pub fn scan_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Repo
     };
     report
         .dynamic
-        .extend(x.dynamic.iter().map(|l| (path.to_string(), *l)));
+        .extend(x.dynamic.iter().map(|d| (path.to_string(), d.line)));
     let comments = line_comments(src);
     let mut calls: Vec<usize> = x
         .sites
         .iter()
         .map(|s| s.call_line)
-        .chain(x.dynamic.iter().copied())
+        .chain(x.dynamic.iter().map(|d| d.line))
         .collect();
     calls.sort_unstable();
+    let lines: Vec<&str> = src.lines().collect();
+    for d in &x.dynamic {
+        let site = SqlSite {
+            call_line: d.line,
+            sql_line: d.line,
+            via_const: false,
+            sql: String::new(),
+        };
+        let near: Vec<&str> = rust_allow_ranges(&calls, &site)
+            .iter()
+            .flat_map(|&(a, b)| (a.max(1)..=b).filter_map(|n| comments.get(&n)))
+            .map(String::as_str)
+            .collect();
+        let text: Vec<&str> = lines
+            .get(d.line.saturating_sub(1)..d.end_line.min(lines.len()))
+            .unwrap_or_default()
+            .iter()
+            .map(|l| l.trim())
+            .collect();
+        dynamic_site(path, d, &text, &near, checker, report);
+    }
     for site in &x.sites {
         let near: Vec<&str> = rust_allow_ranges(&calls, site)
             .iter()
@@ -240,6 +261,60 @@ pub fn scan_sql_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut 
         let comments: Vec<&str> = st.comments.iter().map(String::as_str).collect();
         check_site(path, &site, &comments, checker, report);
     }
+}
+
+/// Records the `injection/*` finding of a call whose SQL is built at runtime. Its baseline
+/// fingerprint is the source text of the call (there is no SQL to fingerprint), so it survives
+/// moving the code but not editing it.
+fn dynamic_site(
+    path: &str,
+    d: &DynamicSite,
+    text: &[&str],
+    comments: &[&str],
+    checker: &Checker<'_>,
+    report: &mut Report,
+) {
+    let (rule, msg) = if d.formatted {
+        (Rule::InjectionFormatSql, Msg::FormatSql)
+    } else {
+        (Rule::InjectionDynamicSql, Msg::DynamicSql)
+    };
+    let severity = checker.severities.of(rule);
+    if severity == Severity::Off {
+        return;
+    }
+    let f = Finding {
+        rule,
+        scope: String::new(),
+        table: String::new(),
+        location: None,
+        msg,
+    };
+    if allowed(comments, &f, checker.scopes) {
+        report.allowed += 1;
+        return;
+    }
+    report.violations.push(Violation {
+        path: path.to_string(),
+        line: d.line,
+        severity,
+        entry: Entry {
+            path: path.to_string(),
+            scope: String::new(),
+            rule,
+            table: String::new(),
+            fingerprint: format!("src:{:016x}", fnv1a(&text.join("\n"))),
+        },
+        finding: f,
+        snippet: clip(text.first().copied().unwrap_or("")),
+    });
+}
+
+/// 64-bit FNV-1a (stable across Rust versions, unlike `DefaultHasher`).
+fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Checks one query and records its findings.
@@ -396,6 +471,7 @@ mod tests {
         m.entry("safety".into()).or_insert(Severity::Off);
         m.entry("correctness".into()).or_insert(Severity::Off);
         m.entry("performance".into()).or_insert(Severity::Off);
+        m.entry("injection".into()).or_insert(Severity::Off);
         Severities::new(m).unwrap()
     }
 
@@ -454,6 +530,33 @@ mod tests {
         let src = "fn a() { sqlx::query(WIPE); }\n// tenant-sql: allow(cleanup across all tenants)\nconst WIPE: &str = \"DELETE FROM t\";\n";
         let r = default_scan("y.rs", src);
         assert_eq!((r.allowed, r.violations.len()), (1, 0));
+    }
+
+    #[test]
+    fn dynamic_sql_is_reported_by_kind_and_honours_allow() {
+        let src = "fn f(t: &str, q: &str) {\n    sqlx::query(&format!(\"SELECT 1 FROM {t}\"));\n    sqlx::query(q);\n    // querylint: allow(injection/format-sql) table name from a fixed list\n    sqlx::query(&format!(\"SELECT 1 FROM {t}\"));\n}\n";
+        let r = scan("d.rs", src, &Severities::default());
+        let got: Vec<(usize, Rule, Severity)> = r
+            .violations
+            .iter()
+            .map(|v| (v.line, v.finding.rule, v.severity))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (2, Rule::InjectionFormatSql, Severity::Error),
+                (3, Rule::InjectionDynamicSql, Severity::Warn),
+            ]
+        );
+        assert_eq!(r.allowed, 1);
+        assert_eq!(
+            r.violations[0].snippet,
+            "sqlx::query(&format!(\"SELECT 1 FROM {t}\"));"
+        );
+        // The fingerprint follows the source line, not the line number.
+        let moved = scan("d.rs", &format!("\n\n{src}"), &Severities::default());
+        assert_eq!(moved.violations[0].entry, r.violations[0].entry);
+        assert_eq!(moved.violations[0].line, 4);
     }
 
     #[test]
