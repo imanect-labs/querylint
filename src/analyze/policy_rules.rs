@@ -65,14 +65,21 @@ fn required(
     if filters.is_empty() {
         return;
     }
-    let mut terms = Vec::new();
-    for q in level.quals.iter().chain(&level.outer_quals) {
-        and_terms(q, &mut terms);
+    let mut where_terms = Vec::new();
+    for q in &level.quals {
+        and_terms(q, &mut where_terms);
     }
     for (name, tables) in &level.aliases {
         let [table] = tables.iter().collect::<Vec<_>>()[..] else {
             continue;
         };
+        // An outer join's ON filters only its nullable side: the preserved side keeps every row.
+        let mut terms = where_terms.clone();
+        for (q, names) in &level.nullable_quals {
+            if names.contains(name) {
+                and_terms(q, &mut terms);
+            }
+        }
         for (f, cond) in filters {
             let col = f.column.to_lowercase();
             if f.exclude_tables.contains_key(table)
@@ -126,7 +133,8 @@ fn sensitive(outputs: &[Value], level: &Level<'_>, cx: &Context<'_>, out: &mut V
         let Some(allowed) = cx.policy.sensitive(table, column) else {
             return;
         };
-        if path_allowed(allowed, cx.path) || !seen.insert((table.to_string(), column.to_string())) {
+        if path_allowed(&allowed, cx.path) || !seen.insert((table.to_string(), column.to_string()))
+        {
             return;
         }
         out.push(finding(
@@ -292,7 +300,7 @@ fn owners(stmt: &Value, cte: &HashSet<String>, cx: &Context<'_>, out: &mut Vec<F
             continue;
         }
         if let Some(allowed) = cx.policy.owners(&table) {
-            if !path_allowed(allowed, cx.path) {
+            if !path_allowed(&allowed, cx.path) {
                 out.push(finding(
                     Rule::BoundaryTableOwner,
                     table.clone(),

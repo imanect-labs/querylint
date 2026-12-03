@@ -7,7 +7,7 @@
 //! | `privilege/rls-bypass` | `SET row_security = off`, `DISABLE` / `NO FORCE ROW LEVEL SECURITY`, BYPASSRLS, a policy whose condition is `true` |
 //! | `privilege/role-switch` | `SET ROLE`, `SET SESSION AUTHORIZATION`, `set_config('role', ...)` |
 //! | `privilege/security-definer` | A SECURITY DEFINER function without `SET search_path` |
-//! | `privilege/tenant-context-forge` | A write to a configured session setting outside the allowed files |
+//! | `privilege/tenant-context-forge` | A write to a configured session setting (or `set_config` with a name chosen at run time) outside the allowed files |
 
 use serde_json::Value;
 
@@ -120,12 +120,13 @@ fn role_options(body: &Value, out: &mut Vec<Finding>) {
     }
 }
 
-/// The string value of a constant (`'off'`, `off`).
+/// The value of a string or integer constant as text (`'off'`, `off`, `0`).
 fn string_const(v: &Value) -> Option<String> {
-    node_of(v, "AConst")
-        .and_then(|c| field(c, "val"))
-        .and_then(|val| field(val, "Sval"))
-        .map(|s| text(s, "sval").to_lowercase())
+    let val = node_of(v, "AConst").and_then(|c| field(c, "val"))?;
+    if let Some(s) = field(val, "Sval") {
+        return Some(text(s, "sval").to_lowercase());
+    }
+    field(val, "Ival").map(|i| int(i, "ival").to_string())
 }
 
 /// `SET name = value` (statements have no location).
@@ -146,10 +147,32 @@ fn set_config(body: &Value, cx: &Context<'_>, out: &mut Vec<Finding>) {
     }
     let args = list(body, "args");
     let Some(setting_name) = args.first().and_then(string_const) else {
+        // A name chosen at run time (`set_config($1, ...)`) can be the tenant context.
+        dynamic_setting(location(body), cx, out);
         return;
     };
     let value = args.get(1).and_then(string_const);
     setting(&setting_name, value.as_deref(), location(body), cx, out);
+}
+
+/// `set_config` with a name that is not a constant, outside the files allowed to write the
+/// tenant context (only when one is configured).
+fn dynamic_setting(loc: Option<usize>, cx: &Context<'_>, out: &mut Vec<Finding>) {
+    let Some(tc) = &cx.policy.tenant_context else {
+        return;
+    };
+    if tc.settings.is_empty() || path_allowed(&tc.allowed, cx.path) {
+        return;
+    }
+    push(
+        out,
+        Rule::PrivilegeTenantContextForge,
+        String::new(),
+        loc,
+        Msg::TenantContextForge {
+            setting: tc.settings.join(" / "),
+        },
+    );
 }
 
 fn setting(

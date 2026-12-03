@@ -174,7 +174,7 @@ SELECT * FROM documents WHERE tenant_id = $1 OR id = $2    -- これも読める
 | `privilege/rls-bypass` | `SET row_security = off`、`ALTER TABLE ... DISABLE` / `NO FORCE ROW LEVEL SECURITY`、`BYPASSRLS`、条件が `true` のポリシ | error |
 | `privilege/role-switch` | `SET ROLE`、`SET SESSION AUTHORIZATION`、`set_config('role', ...)` | error |
 | `privilege/security-definer` | `search_path` を固定しない `SECURITY DEFINER` 関数 | error |
-| `privilege/tenant-context-forge` | 行レベルセキュリティが信頼する設定値（`policy.tenant_context`）を、許可したファイル以外で書く | error |
+| `privilege/tenant-context-forge` | 行レベルセキュリティが信頼する設定値（`policy.tenant_context`）を、許可したファイル以外で書く（名前を実行時に決める `set_config` も） | error |
 
 ### `fetch`: 必要以上に読む
 
@@ -203,7 +203,7 @@ migration は文ごとに検査します（`privilege` パックも）。後の 
 
 | 検査 | 報告するもの | 既定 |
 |---|---|---|
-| `ops/for-update-queue` | `SKIP LOCKED` / `NOWAIT` の無いキュー型の `FOR UPDATE ... LIMIT`。全ワーカーが同じ行を待つ | warn |
+| `ops/for-update-queue` | `SKIP LOCKED` / `NOWAIT` の無いキュー型の `FOR UPDATE ... LIMIT`（一意キーでの 1 行取得は除く）。全ワーカーが同じ行を待つ | warn |
 | `ops/lock-order` | 2 つの関数が同じ 2 つの表を逆順にロックする（UPDATE・DELETE・`FOR UPDATE`） | warn |
 
 ### プロジェクトの規約: `filter`・`column`・`boundary`

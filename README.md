@@ -181,7 +181,7 @@ Checked in application SQL and in migrations.
 | `privilege/rls-bypass` | `SET row_security = off`, `ALTER TABLE ... DISABLE` / `NO FORCE ROW LEVEL SECURITY`, `BYPASSRLS`, a policy whose condition is `true` | error |
 | `privilege/role-switch` | `SET ROLE`, `SET SESSION AUTHORIZATION`, `set_config('role', ...)` | error |
 | `privilege/security-definer` | A `SECURITY DEFINER` function that does not pin `search_path` | error |
-| `privilege/tenant-context-forge` | A write to a session setting that row-level security trusts (`policy.tenant_context`), outside the files allowed to | error |
+| `privilege/tenant-context-forge` | A write to a session setting that row-level security trusts (`policy.tenant_context`), (or `set_config` with a name chosen at run time) outside the files allowed to | error |
 
 ### `fetch`: reading more than needed
 
@@ -210,7 +210,7 @@ migrations is judged on the final schema and reported where the table or key was
 
 | Rule | What it reports | Default |
 |---|---|---|
-| `ops/for-update-queue` | A queue-style `FOR UPDATE ... LIMIT` without `SKIP LOCKED` / `NOWAIT`: every worker waits for the same row | warn |
+| `ops/for-update-queue` | A queue-style `FOR UPDATE ... LIMIT` (not a lookup by unique key) without `SKIP LOCKED` / `NOWAIT`: every worker waits for the same row | warn |
 | `ops/lock-order` | Two functions that lock the same pair of tables (UPDATE, DELETE, `FOR UPDATE`) in opposite orders | warn |
 
 ### Project policy: `filter`, `column`, `boundary`

@@ -13,7 +13,8 @@ use crate::message::Msg;
 use crate::rules::Rule;
 use crate::schema::{relname, Schema};
 
-/// Calls `f` for every SELECT / UPDATE / DELETE in the tree.
+/// Calls `f` for every SELECT / UPDATE / DELETE in the tree, the arms of UNION / INTERSECT /
+/// EXCEPT included.
 pub(super) fn levels(v: &Value, f: &mut impl FnMut(&str, &Value)) {
     match v {
         Value::Object(m) => {
@@ -21,12 +22,45 @@ pub(super) fn levels(v: &Value, f: &mut impl FnMut(&str, &Value)) {
                 if matches!(k.as_str(), "SelectStmt" | "UpdateStmt" | "DeleteStmt") {
                     f(k, child);
                 }
+                if k == "SelectStmt" {
+                    set_operation_arms(child, f);
+                }
                 levels(child, f);
             }
         }
         Value::Array(items) => {
             for child in items {
                 levels(child, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The arms of a set operation are SelectStmts in plain fields (`larg` / `rarg`), not nodes.
+fn set_operation_arms(select: &Value, f: &mut impl FnMut(&str, &Value)) {
+    for side in ["larg", "rarg"] {
+        if let Some(arm) = field(select, side) {
+            f("SelectStmt", arm);
+            set_operation_arms(arm, f);
+        }
+    }
+}
+
+/// The reference names (alias or table name) of the tables of a FROM item.
+fn reference_names(item: &Value, out: &mut Vec<String>) {
+    match node(item) {
+        Some(("RangeVar", rv)) => out.push(
+            field(rv, "alias")
+                .map(|a| text(a, "aliasname").to_lowercase())
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| relname(rv)),
+        ),
+        Some(("JoinExpr", j)) => {
+            for side in ["larg", "rarg"] {
+                if let Some(s) = field(j, side) {
+                    reference_names(s, out);
+                }
             }
         }
         _ => {}
@@ -46,6 +80,9 @@ pub(super) struct Level<'a> {
     pub(super) quals: Vec<&'a Value>,
     /// Outer-join ON conditions (used only for their join columns).
     pub(super) outer_quals: Vec<&'a Value>,
+    /// Outer-join ON conditions with the reference names of the side they filter: the
+    /// nullable side of a LEFT / RIGHT join (a FULL join's ON filters neither side).
+    pub(super) nullable_quals: Vec<(&'a Value, Vec<String>)>,
     /// `JOIN ... USING (...)` columns.
     pub(super) using: Vec<String>,
     /// Reference name → location of the table reference.
@@ -66,6 +103,7 @@ impl<'a> Level<'a> {
             only_tables: true,
             quals: Vec::new(),
             outer_quals: Vec::new(),
+            nullable_quals: Vec::new(),
             using: Vec::new(),
             locations: BTreeMap::new(),
         };
@@ -89,6 +127,16 @@ impl<'a> Level<'a> {
                         l.quals.extend(field(j, "quals"));
                     } else {
                         l.outer_quals.extend(field(j, "quals"));
+                        let nullable = match int(j, "jointype") {
+                            ast::JOIN_LEFT => field(j, "rarg"),
+                            ast::JOIN_RIGHT => field(j, "larg"),
+                            _ => None,
+                        };
+                        if let (Some(q), Some(side)) = (field(j, "quals"), nullable) {
+                            let mut names = Vec::new();
+                            reference_names(side, &mut names);
+                            l.nullable_quals.push((q, names));
+                        }
                     }
                     l.using.extend(
                         list(j, "using_clause")

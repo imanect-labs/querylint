@@ -78,6 +78,7 @@ pub(crate) const OBJECT_COLUMN: i64 = 7;
 pub(crate) const OBJECT_FOREIGN_TABLE: i64 = 19;
 pub(crate) const OBJECT_INDEX: i64 = 21;
 pub(crate) const OBJECT_MATVIEW: i64 = 24;
+pub(crate) const OBJECT_POLICY: i64 = 29;
 pub(crate) const OBJECT_TABLE: i64 = 42;
 pub(crate) const OBJECT_VIEW: i64 = 52;
 pub(crate) const BOOL_NOT: i64 = 3;

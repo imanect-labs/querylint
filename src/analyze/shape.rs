@@ -82,21 +82,8 @@ pub(super) fn check_shape(tree: &Value, cx: &Context<'_>) -> Vec<Finding> {
 fn top_level(stmt: &Value, cte: &HashSet<String>, cx: &Context<'_>, out: &mut Vec<Finding>) {
     match node(stmt) {
         Some(("SelectStmt", s)) => {
-            for arm in set_arms(s) {
-                if has_table(arm, cte) {
-                    for t in list(arm, "target_list") {
-                        if let Some(loc) = star(t, arm, cte) {
-                            out.push(finding(
-                                Rule::FetchSelectStar,
-                                String::new(),
-                                Some(loc),
-                                Msg::SelectStar { returning: false },
-                            ));
-                        }
-                    }
-                }
-                unbounded(arm, cx, out);
-            }
+            let mut seen = HashSet::new();
+            output(s, &BTreeMap::new(), true, false, cte, cx, &mut seen, out);
         }
         Some(("InsertStmt" | "UpdateStmt" | "DeleteStmt", s)) => {
             for t in list(s, "returning_list") {
@@ -115,6 +102,123 @@ fn top_level(stmt: &Value, cte: &HashSet<String>, cx: &Context<'_>, out: &mut Ve
         }
         _ => {}
     }
+}
+
+/// A SELECT whose rows reach the result: its stars (when the outer query passes every column
+/// through, `star_through`) and whether it reads a large table with no WHERE / LIMIT here or in
+/// the queries around it (`bounded`). Follows CTE references and subqueries in FROM.
+#[allow(clippy::too_many_arguments)]
+fn output<'v>(
+    select: &'v Value,
+    outer_ctes: &BTreeMap<String, &'v Value>,
+    star_through: bool,
+    bounded: bool,
+    cte: &HashSet<String>,
+    cx: &Context<'_>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Finding>,
+) {
+    let mut ctes = outer_ctes.clone();
+    if let Some(w) = field(select, "with_clause") {
+        for c in list(w, "ctes") {
+            if let Some(c) = node_of(c, "CommonTableExpr") {
+                if let Some(q) = field(c, "ctequery").and_then(|q| node_of(q, "SelectStmt")) {
+                    ctes.insert(text(c, "ctename").to_lowercase(), q);
+                }
+            }
+        }
+    }
+    let bounded = bounded || limited(select);
+    for arm in set_arms(select) {
+        let arm_bounded = bounded || field(arm, "where_clause").is_some() || limited(arm);
+        let stars: Vec<(Option<String>, Option<usize>)> = list(arm, "target_list")
+            .iter()
+            .filter_map(star_of)
+            .collect();
+        if star_through && has_table(arm, cte) {
+            for t in list(arm, "target_list") {
+                if let Some(loc) = star(t, arm, cte) {
+                    out.push(finding(
+                        Rule::FetchSelectStar,
+                        String::new(),
+                        Some(loc),
+                        Msg::SelectStar { returning: false },
+                    ));
+                }
+            }
+        }
+        if !arm_bounded {
+            unbounded(arm, cx, out);
+        }
+        let inner_bounded = arm_bounded || aggregate_only(arm);
+        for item in list(arm, "from_clause") {
+            let (name, inner) = match node(item) {
+                Some(("RangeVar", rv)) => {
+                    let table = relname(rv);
+                    let Some(q) = ctes.get(&table).copied() else {
+                        continue;
+                    };
+                    // A recursive CTE refers to itself.
+                    if !seen.insert(table.clone()) {
+                        continue;
+                    }
+                    (reference_name(rv), q)
+                }
+                Some(("RangeSubselect", r)) => {
+                    let Some(q) = field(r, "subquery").and_then(|q| node_of(q, "SelectStmt"))
+                    else {
+                        continue;
+                    };
+                    let name = field(r, "alias")
+                        .map_or_else(String::new, |a| text(a, "aliasname").to_lowercase());
+                    (name, q)
+                }
+                _ => continue,
+            };
+            let passes_stars = star_through
+                && stars
+                    .iter()
+                    .any(|(q, _)| q.as_ref().is_none_or(|q| *q == name));
+            output(
+                inner,
+                &ctes,
+                passes_stars,
+                inner_bounded,
+                cte,
+                cx,
+                seen,
+                out,
+            );
+        }
+    }
+}
+
+/// `(qualifier, location)` of a `*` / `q.*` select-list entry.
+fn star_of(target: &Value) -> Option<(Option<String>, Option<usize>)> {
+    let colref = node_of(target, "ResTarget")
+        .and_then(|r| field(r, "val"))
+        .and_then(|v| node_of(v, "ColumnRef"))?;
+    if !is_star(colref) {
+        return None;
+    }
+    let fields = list(colref, "fields");
+    let q = (fields.len() > 1)
+        .then(|| fields.get(fields.len() - 2).and_then(sval))
+        .flatten()
+        .map(str::to_lowercase);
+    Some((q, location(colref)))
+}
+
+fn reference_name(rv: &Value) -> String {
+    field(rv, "alias")
+        .map(|a| text(a, "aliasname").to_lowercase())
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| relname(rv))
+}
+
+/// A LIMIT that limits (`LIMIT ALL` is a null constant).
+fn limited(select: &Value) -> bool {
+    field(select, "limit_count").is_some_and(|l| !is_null_const(l))
 }
 
 /// The arms of a set operation (`UNION` ...), or the SELECT itself.
@@ -189,18 +293,7 @@ fn star(target: &Value, select: &Value, cte: &HashSet<String>) -> Option<usize> 
 
 /// A large table read with neither WHERE nor LIMIT, returning rows (not just aggregates).
 fn unbounded(select: &Value, cx: &Context<'_>, out: &mut Vec<Finding>) {
-    if field(select, "where_clause").is_some() || field(select, "limit_count").is_some() {
-        return;
-    }
-    let aggregate_only = list(select, "group_clause").is_empty()
-        && !list(select, "target_list").is_empty()
-        && list(select, "target_list").iter().all(|t| {
-            node_of(t, "ResTarget")
-                .and_then(|r| field(r, "val"))
-                .and_then(|v| node_of(v, "FuncCall"))
-                .is_some_and(is_aggregate)
-        });
-    if aggregate_only {
+    if field(select, "where_clause").is_some() || limited(select) || aggregate_only(select) {
         return;
     }
     let mut rvs = Vec::new();
@@ -216,6 +309,18 @@ fn unbounded(select: &Value, cx: &Context<'_>, out: &mut Vec<Finding>) {
             ));
         }
     }
+}
+
+/// Only aggregates in the select list, no GROUP BY: one row.
+fn aggregate_only(select: &Value) -> bool {
+    list(select, "group_clause").is_empty()
+        && !list(select, "target_list").is_empty()
+        && list(select, "target_list").iter().all(|t| {
+            node_of(t, "ResTarget")
+                .and_then(|r| field(r, "val"))
+                .and_then(|v| node_of(v, "FuncCall"))
+                .is_some_and(is_aggregate)
+        })
 }
 
 fn func_name(f: &Value) -> String {
@@ -318,7 +423,9 @@ fn select_level(select: &Value, cte: &HashSet<String>, level: &Level<'_>, out: &
         }
     }
     // ops/for-update-queue
-    let queue = field(select, "limit_count").is_some()
+    // A limit (not `LIMIT ALL`, a null constant) over rows that are not one fixed row by key.
+    let queue = limited(select)
+        && !key_lookup(level)
         && list(select, "locking_clause").iter().any(|c| {
             node_of(c, "LockingClause").is_some_and(|l| {
                 matches!(int(l, "strength"), LCS_FORUPDATE | LCS_FORNOKEYUPDATE)
@@ -467,6 +574,53 @@ fn cartesian(s: &Value, cte: &HashSet<String>, level: &Level<'_>, out: &mut Vec<
     }
 }
 
+fn is_null_const(v: &Value) -> bool {
+    node_of(v, "AConst").is_some_and(|c| c.get("isnull").and_then(Value::as_bool) == Some(true))
+}
+
+/// Whether the level reads one table by equality on every key of one of its unique indexes
+/// (`WHERE id = $1`): at most one row, not a queue.
+fn key_lookup(level: &Level<'_>) -> bool {
+    let tables: Vec<&String> = level.tables().into_iter().collect();
+    let [table] = tables.as_slice() else {
+        return false;
+    };
+    let mut terms = Vec::new();
+    for q in &level.quals {
+        and_terms(q, &mut terms);
+    }
+    let mut equal = BTreeSet::new();
+    for t in terms {
+        let Some(e) = node_of(t, "AExpr") else {
+            continue;
+        };
+        if int(e, "kind") != ast::AEXPR_OP || op_name(e) != "=" {
+            continue;
+        }
+        let (Some(l), Some(r)) = (field(e, "lexpr"), field(e, "rexpr")) else {
+            continue;
+        };
+        for (a, b) in [(l, r), (r, l)] {
+            if node_of(b, "ColumnRef").is_some() {
+                continue;
+            }
+            if let Some((t, c)) = node_of(a, "ColumnRef").and_then(|c| level.resolve(c)) {
+                if t == **table {
+                    equal.insert(c);
+                }
+            }
+        }
+    }
+    level.schema.indexes(table).iter().any(|i| {
+        i.unique
+            && i.predicate.is_empty()
+            && !i.keys.is_empty()
+            && i.keys.iter().all(|k| {
+                matches!(k, crate::schema::IndexKey::Column { name, .. } if equal.contains(name))
+            })
+    })
+}
+
 /// Calls `f` with the fields of every column reference in an expression, subqueries included.
 fn collect_refs(v: &Value, f: &mut impl FnMut(&[&str])) {
     match v {
@@ -502,7 +656,7 @@ fn like_wildcard(e: &Value, out: &mut Vec<Finding>) {
         return;
     };
     // `LIKE ... ESCAPE ...` is parsed as `like_escape(pattern, escape)`: the value is escaped.
-    if node_of(pattern, "FuncCall").is_some() {
+    if node_of(pattern, "FuncCall").is_some_and(|f| func_name(f) == "like_escape") {
         return;
     }
     let mut parts = Vec::new();
@@ -532,6 +686,17 @@ fn concat_parts<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
                 if let Some(s) = field(e, side) {
                     concat_parts(s, out);
                 }
+            }
+        }
+        // `concat('%', $1, '%')`, `lower('%' || $1)`: the value passes through unchanged.
+        Some(("FuncCall", f))
+            if matches!(
+                func_name(f).as_str(),
+                "concat" | "lower" | "upper" | "btrim" | "trim"
+            ) =>
+        {
+            for a in list(f, "args") {
+                concat_parts(a, out);
             }
         }
         Some(("TypeCast", c)) => {

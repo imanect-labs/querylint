@@ -130,12 +130,14 @@ impl Policy {
         self.large_tables.iter().any(|p| matches_name(p, table))
     }
 
-    /// The allowed paths of the sensitive column, if it is one.
-    pub fn sensitive(&self, table: &str, column: &str) -> Option<&[String]> {
-        self.sensitive_columns
-            .iter()
-            .find(|(k, _)| matches_column(k, table, column))
-            .map(|(_, v)| v.as_slice())
+    /// The allowed paths of the sensitive column, if it is one: those of every matching pattern,
+    /// so a specific entry adds to a wildcard one instead of being shadowed by it.
+    pub fn sensitive(&self, table: &str, column: &str) -> Option<Vec<String>> {
+        union(
+            self.sensitive_columns
+                .iter()
+                .filter(|(k, _)| matches_column(k, table, column)),
+        )
     }
 
     pub fn is_immutable(&self, table: &str, column: &str) -> bool {
@@ -156,12 +158,13 @@ impl Policy {
             .map(String::as_str)
     }
 
-    /// The owners of the table (`None` when no pattern names it).
-    pub fn owners(&self, table: &str) -> Option<&[String]> {
-        self.table_owners
-            .iter()
-            .find(|(k, _)| matches_name(k, table))
-            .map(|(_, v)| v.as_slice())
+    /// The owners of the table (`None` when no pattern names it), from every matching pattern.
+    pub fn owners(&self, table: &str) -> Option<Vec<String>> {
+        union(
+            self.table_owners
+                .iter()
+                .filter(|(k, _)| matches_name(k, table)),
+        )
     }
 
     pub fn is_money(&self, column: &str) -> bool {
@@ -170,6 +173,20 @@ impl Policy {
             None => MONEY.iter().any(|p| matches_name(p, column)),
         }
     }
+}
+
+/// The paths of all the entries, `None` when there are none.
+fn union<'p>(entries: impl Iterator<Item = (&'p String, &'p Vec<String>)>) -> Option<Vec<String>> {
+    let mut out: Option<Vec<String>> = None;
+    for (_, paths) in entries {
+        let all = out.get_or_insert_with(Vec::new);
+        for p in paths {
+            if !all.contains(p) {
+                all.push(p.clone());
+            }
+        }
+    }
+    out
 }
 
 /// `column` (any table) or `table.column`, each part a name pattern.
@@ -338,6 +355,16 @@ mod tests {
             .insert("billing_*".into(), vec!["billing/**".into()]);
         assert!(p.is_large("audit_log") && !p.is_large("users"));
         assert!(p.sensitive("users", "password_hash").is_some());
+        // A specific entry adds to the wildcard one, whichever sorts first.
+        p.table_owners
+            .insert("billing_reports".into(), vec!["reports/**".into()]);
+        assert_eq!(
+            p.owners("billing_reports").unwrap(),
+            vec!["billing/**".to_string(), "reports/**".to_string()]
+        );
+        p.sensitive_columns
+            .insert("users.*".into(), vec!["admin/**".into()]);
+        assert_eq!(p.sensitive("users", "password_hash").unwrap().len(), 2);
         assert!(p.is_immutable("x", "created_at") && p.is_immutable("users", "email"));
         assert!(!p.is_immutable("orgs", "email"));
         let cols = vec!["id".to_string(), "version".to_string()];

@@ -88,7 +88,8 @@ impl Schema {
             "CreateTrigStmt" => self.create_trigger(body),
             "CreatePolicyStmt" => {
                 if let Some(t) = field(body, "table").map(relname) {
-                    self.table_mut(&t).policies += 1;
+                    let name = text(body, "policy_name").to_lowercase();
+                    self.table_mut(&t).policies.insert(name);
                 }
             }
             "AlterTableStmt" => self.alter(body),
@@ -101,6 +102,21 @@ impl Schema {
     fn drop(&mut self, body: &Value) {
         let kind = int(body, "remove_type");
         for obj in list(body, "objects") {
+            // DROP POLICY p ON t: the items are [schema,] table, policy.
+            if kind == ast::OBJECT_POLICY {
+                let items: Vec<String> = node_of(obj, "List")
+                    .and_then(|l| svals(list(l, "items")))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(str::to_lowercase)
+                    .collect();
+                if let [.., table, policy] = items.as_slice() {
+                    if let Some(t) = self.tables.get_mut(table) {
+                        t.policies.remove(policy);
+                    }
+                }
+                continue;
+            }
             let Some(name) = node_of(obj, "List")
                 .and_then(|l| list(l, "items").last())
                 .and_then(sval)
@@ -211,6 +227,7 @@ impl Schema {
             },
             keys,
             predicate: field(body, "where_clause").map_or_else(Vec::new, columns_in),
+            unique: body.get("unique").and_then(Value::as_bool) == Some(true),
         };
         let inh =
             field(body, "relation").is_some_and(|r| r.get("inh") != Some(&Value::Bool(false)));
@@ -335,6 +352,16 @@ impl Schema {
     fn rename(&mut self, body: &Value) {
         let new = text(body, "newname").to_lowercase();
         match int(body, "rename_type") {
+            ast::OBJECT_POLICY => {
+                let Some(table) = field(body, "relation").map(relname) else {
+                    return;
+                };
+                if let Some(t) = self.tables.get_mut(&table) {
+                    if t.policies.remove(&text(body, "subname").to_lowercase()) {
+                        t.policies.insert(new);
+                    }
+                }
+            }
             ast::OBJECT_TABLE | ast::OBJECT_FOREIGN_TABLE => {
                 let Some(name) = field(body, "relation").map(relname) else {
                     return;
@@ -467,6 +494,7 @@ fn apply_column(t: &mut Table, col: &str, def: &Value) {
                         opclass: None,
                     }],
                     predicate: Vec::new(),
+                    unique: true,
                 });
             }
             _ => {}
@@ -502,6 +530,7 @@ fn apply_table_constraint(t: &mut Table, c: &Value) {
             })
             .collect(),
         predicate: Vec::new(),
+        unique: true,
     });
 }
 

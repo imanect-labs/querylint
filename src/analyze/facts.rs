@@ -63,14 +63,15 @@ pub fn sql_facts(sql: &str) -> Option<SqlFacts> {
         collect_cte_names(stmt, &mut cte);
     }
     for stmt in &stmts {
-        walk(stmt, &mut |kind, body| {
-            if kind == "RangeVar" {
-                let t = relname(body);
-                if !cte.contains(&t) && !f.tables.contains(&t) {
-                    f.tables.push(t);
-                }
+        // Every RangeVar, also the plain `relation` field of INSERT / UPDATE / DELETE.
+        let mut rvs = Vec::new();
+        super::collect_rangevars(stmt, &mut rvs);
+        for rv in rvs {
+            let t = relname(rv);
+            if !cte.contains(&t) && !f.tables.contains(&t) {
+                f.tables.push(t);
             }
-        });
+        }
         locks(stmt, &cte, &mut f.locks);
     }
     if let [stmt] = stmts.as_slice() {
@@ -95,14 +96,15 @@ pub fn sql_facts(sql: &str) -> Option<SqlFacts> {
     Some(f)
 }
 
-/// Tables locked by the statement and its nested statements.
+/// Tables locked by the statement and its nested statements, in the order the locks are taken:
+/// a nested statement (`WHERE id IN (SELECT ... FOR UPDATE)`) runs before the one around it.
 fn locks(v: &Value, cte: &HashSet<String>, out: &mut Vec<String>) {
     let mut add = |t: String| {
         if !cte.contains(&t) && !out.contains(&t) {
             out.push(t);
         }
     };
-    walk(v, &mut |kind, body| match kind {
+    walk_post(v, &mut |kind, body| match kind {
         "UpdateStmt" | "DeleteStmt" => {
             if let Some(rv) = field(body, "relation") {
                 add(relname(rv));
@@ -157,6 +159,26 @@ fn walk(v: &Value, f: &mut impl FnMut(&str, &Value)) {
         Value::Array(items) => {
             for child in items {
                 walk(child, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Like [`walk`], but calls `f` on a node after its children.
+fn walk_post(v: &Value, f: &mut impl FnMut(&str, &Value)) {
+    match v {
+        Value::Object(m) => {
+            for (k, child) in m {
+                walk_post(child, f);
+                if k.chars().next().is_some_and(char::is_uppercase) {
+                    f(k, child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                walk_post(child, f);
             }
         }
         _ => {}

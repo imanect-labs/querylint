@@ -557,3 +557,136 @@ fn table_owner() {
     );
     assert_eq!(owner, vec![]);
 }
+
+/// Cases found in review: set operations, LEFT JOIN, CTEs, function calls, `LIMIT ALL`.
+#[test]
+fn set_operations_joins_and_ctes() {
+    // Every arm of a UNION is a query level.
+    let r = Rule::FilterRequiredPredicate;
+    ng(
+        "SELECT id FROM users WHERE tenant_id = $1 AND deleted_at IS NULL \
+         UNION SELECT id FROM teams WHERE tenant_id = $1",
+        r,
+    );
+    ng(
+        "SELECT email FROM users WHERE tenant_id = $1 AND deleted_at IS NULL \
+         UNION SELECT name FROM teams WHERE tenant_id = $1 AND email LIKE '%' || $2",
+        Rule::InjectionLikeWildcard,
+    );
+    // A LEFT JOIN's ON does not filter the preserved side, only the nullable one.
+    ng(
+        "SELECT u.id FROM users u LEFT JOIN teams t ON t.id = u.team_id AND u.deleted_at IS NULL \
+         WHERE u.tenant_id = $1 AND t.deleted_at IS NULL",
+        r,
+    );
+    ok(
+        "SELECT u.id FROM users u LEFT JOIN teams t ON t.id = u.team_id AND t.deleted_at IS NULL \
+         WHERE u.tenant_id = $1 AND u.deleted_at IS NULL",
+        r,
+    );
+
+    // Stars and bounds through CTEs and subqueries.
+    let star = Rule::FetchSelectStar;
+    ng("WITH x AS (SELECT * FROM users) SELECT * FROM x", star);
+    ng("SELECT * FROM (SELECT * FROM users) s", star);
+    ok("WITH x AS (SELECT * FROM users) SELECT id FROM x", star);
+    ok("SELECT s.id FROM (SELECT * FROM users) s", star);
+    let ub = Rule::FetchUnbounded;
+    ng(
+        "WITH x AS (SELECT msg FROM audit_log) SELECT msg FROM x",
+        ub,
+    );
+    ng("SELECT msg FROM audit_log LIMIT ALL", ub);
+    ok(
+        "WITH x AS (SELECT msg FROM audit_log) SELECT msg FROM x LIMIT 5",
+        ub,
+    );
+    ok("SELECT count(*) FROM (SELECT msg FROM audit_log) s", ub);
+    ok(
+        "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r",
+        ub,
+    );
+
+    // The pattern passes through concat / lower; only ESCAPE makes it safe.
+    let lw = Rule::InjectionLikeWildcard;
+    ng(
+        "SELECT id FROM users WHERE email LIKE concat('%', $1, '%')",
+        lw,
+    );
+    ng(
+        "SELECT id FROM users WHERE email ILIKE lower('%' || $1 || '%')",
+        lw,
+    );
+    ok(
+        "SELECT id FROM users WHERE email LIKE '%' || $1 ESCAPE '!'",
+        lw,
+    );
+    ok(
+        "SELECT id FROM users WHERE email LIKE '%' || replace($1, '%', '\\%')",
+        lw,
+    );
+
+    // A lock of one row by its key is not a queue; `LIMIT ALL` is no limit.
+    let q = Rule::OpsForUpdateQueue;
+    ok("SELECT id FROM jobs WHERE id = $1 LIMIT 1 FOR UPDATE", q);
+    ok(
+        "SELECT id FROM jobs WHERE state = 'x' LIMIT ALL FOR UPDATE",
+        q,
+    );
+    ng("SELECT id FROM jobs WHERE state = $1 LIMIT 1 FOR UPDATE", q);
+}
+
+#[test]
+fn row_security_integer_and_dynamic_set_config() {
+    let msg = ng("SET row_security TO 0", Rule::PrivilegeRlsBypass);
+    assert!(matches!(msg, Msg::RlsBypass { .. }));
+    // A setting name chosen at run time may be the tenant context.
+    ng(
+        "SELECT set_config($1, $2, true)",
+        Rule::PrivilegeTenantContextForge,
+    );
+    assert_eq!(
+        rules_at(
+            "SELECT set_config($1, $2, true)",
+            "crates/db/src/tenant.rs",
+            &["privilege"]
+        ),
+        vec![]
+    );
+}
+
+#[test]
+fn facts_of_writes_and_nested_locks() {
+    use querylint::analyze::sql_facts;
+    for sql in [
+        "UPDATE users SET email = $2 WHERE tenant_id = $1",
+        "DELETE FROM users WHERE tenant_id = $1",
+        "INSERT INTO users (tenant_id) VALUES ($1)",
+    ] {
+        assert_eq!(sql_facts(sql).unwrap().tables, vec!["users"], "{sql}");
+    }
+    // The subquery takes its lock before the UPDATE around it.
+    let f = sql_facts(
+        "UPDATE users SET email = $1 WHERE id IN (SELECT id FROM teams WHERE id = $2 FOR UPDATE)",
+    )
+    .unwrap();
+    assert_eq!(f.locks, vec!["teams", "users"]);
+}
+
+#[test]
+fn drop_policy_leaves_rls_missing() {
+    let mut s = Schema::default();
+    let mut w = Vec::new();
+    s.apply_ddl(
+        "CREATE TABLE t (id int, tenant_id text);
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY p ON t USING (tenant_id = current_setting('app.tenant_id'));
+         CREATE POLICY q ON t USING (true);
+         ALTER POLICY q ON t RENAME TO r;
+         DROP POLICY p ON t;",
+        &mut w,
+    );
+    assert!(s.has_policy("t"));
+    s.apply_ddl("DROP POLICY IF EXISTS r ON public.t;", &mut w);
+    assert!(!s.has_policy("t") && s.rls_enabled("t"));
+}

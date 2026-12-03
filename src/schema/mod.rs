@@ -54,6 +54,8 @@ pub struct Index {
     pub keys: Vec<IndexKey>,
     /// Columns the WHERE clause of a partial index reads (empty for a full index).
     pub predicate: Vec<String>,
+    /// UNIQUE or PRIMARY KEY: an equality on every key finds at most one row.
+    pub unique: bool,
 }
 
 impl Index {
@@ -83,8 +85,8 @@ pub(crate) struct Table {
     types: BTreeMap<String, String>,
     /// ENABLE ROW LEVEL SECURITY.
     rls: bool,
-    /// Number of CREATE POLICY on the table.
-    policies: usize,
+    /// Names of the policies on the table (CREATE POLICY less DROP POLICY).
+    pub(crate) policies: std::collections::BTreeSet<String>,
 }
 
 /// Tables and views by name (lowercase).
@@ -165,7 +167,9 @@ impl Schema {
 
     /// Whether any policy is defined on the table.
     pub fn has_policy(&self, table: &str) -> bool {
-        self.tables.get(table).is_some_and(|t| t.policies > 0)
+        self.tables
+            .get(table)
+            .is_some_and(|t| !t.policies.is_empty())
     }
 
     /// Whether the column is NOT NULL. `None` when the table or column is unknown.

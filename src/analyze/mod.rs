@@ -182,7 +182,7 @@ impl Analyzer<'_> {
 }
 
 /// Collects every `RangeVar` (object with `relname`) in the syntax tree.
-fn collect_rangevars<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
+pub(super) fn collect_rangevars<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
     match v {
         Value::Object(m) => {
             if m.contains_key("relname") && m.contains_key("inh") {
