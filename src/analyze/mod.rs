@@ -20,6 +20,7 @@
 
 mod general;
 mod level;
+mod schema_rules;
 mod stmt;
 
 use std::collections::HashSet;
@@ -70,6 +71,7 @@ pub fn check(sql: &str, schema: &Schema, scopes: &[ScopeSpec]) -> Vec<Finding> {
         }
     };
     let mut out = general::check_general(&tree, schema);
+    out.extend(schema_rules::check_schema(&tree, schema));
     for scope in scopes {
         let mut a = Analyzer {
             ctx: Ctx { schema, scope },
