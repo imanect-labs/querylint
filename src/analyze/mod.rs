@@ -20,6 +20,7 @@
 
 mod general;
 mod level;
+mod performance;
 mod schema_rules;
 mod stmt;
 
@@ -72,6 +73,7 @@ pub fn check(sql: &str, schema: &Schema, scopes: &[ScopeSpec]) -> Vec<Finding> {
     };
     let mut out = general::check_general(&tree, schema);
     out.extend(schema_rules::check_schema(&tree, schema));
+    out.extend(performance::check_performance(&tree, schema));
     for scope in scopes {
         let mut a = Analyzer {
             ctx: Ctx { schema, scope },

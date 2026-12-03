@@ -62,7 +62,7 @@ fn scans_tracked_sources_against_migrations() {
     let repo = TempRepo::new("scan");
     repo.write(
         "migrations/0001_init.sql",
-        "CREATE TABLE node (id uuid, tenant_id text);",
+        "CREATE TABLE node (id uuid PRIMARY KEY, tenant_id text);",
     );
     repo.write(
         "migrations/0002_more.sql",
@@ -97,7 +97,7 @@ fn sql_files_are_linted_and_migrations_are_not() {
     let repo = TempRepo::new("sqlfiles");
     repo.write(
         "db/migrations/0001_init.sql",
-        "CREATE TABLE node (id uuid, tenant_id text);\nDELETE FROM node;",
+        "CREATE TABLE node (id uuid PRIMARY KEY, tenant_id text);\nDELETE FROM node;",
     );
     repo.write(
         "db/queries/node.sql",

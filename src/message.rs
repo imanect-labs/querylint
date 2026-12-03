@@ -97,6 +97,16 @@ pub enum Msg {
     UnknownColumn { table: String, column: String },
     /// An INSERT that omits NOT NULL columns without defaults.
     InsertMissingNotNull { table: String, columns: Vec<String> },
+    /// A LIKE pattern that starts with a wildcard.
+    LeadingWildcardLike { column: String },
+    /// A function or cast around an indexed column.
+    FunctionOnIndexedColumn {
+        table: String,
+        column: String,
+        function: String,
+    },
+    /// A table filtered only on columns that lead no index.
+    UnindexedFilter { table: String, columns: Vec<String> },
 }
 
 fn either(cols: &[String]) -> String {
@@ -299,6 +309,27 @@ impl Msg {
             (Msg::LimitWithoutOrder, Ja) => {
                 "ORDER BY の無い LIMIT / OFFSET（どの行が返るかは決まらない）".into()
             }
+            (Msg::LeadingWildcardLike { column }, En) => format!(
+                "a LIKE pattern on `{column}` starts with a wildcard, so no B-tree index can be used (a pg_trgm GIN/GiST index can)"
+            ),
+            (Msg::LeadingWildcardLike { column }, Ja) => format!(
+                "`{column}` の LIKE パターンがワイルドカードで始まるため B-tree 索引が使えない（pg_trgm の GIN/GiST 索引なら使える）"
+            ),
+            (Msg::FunctionOnIndexedColumn { table, column, function }, En) => format!(
+                "`{function}(...)` around `{table}.{column}` prevents its index from being used; compare the bare column or add an index on the expression"
+            ),
+            (Msg::FunctionOnIndexedColumn { table, column, function }, Ja) => format!(
+                "`{table}.{column}` を `{function}(...)` で包んでいるため索引が使えない。列のまま比較するか、式に索引を張る"
+            ),
+            (Msg::UnindexedFilter { table, columns }, En) => format!(
+                "`{table}` is filtered on {} but no index starts with {}; this scans the whole table",
+                either(columns).replace(" / ", ", "),
+                if columns.len() == 1 { "it" } else { "any of them" }
+            ),
+            (Msg::UnindexedFilter { table, columns }, Ja) => format!(
+                "`{table}` を {} で絞っているが、これらで始まる索引が無いため全件走査になる",
+                either(columns).replace(" / ", "・")
+            ),
             (Msg::UnknownTable { table }, En) => {
                 format!("table `{table}` is not created by any migration")
             }
@@ -582,6 +613,16 @@ mod tests {
                 column: "c".into(),
             },
             Msg::InsertMissingNotNull {
+                table: t(),
+                columns: c(),
+            },
+            Msg::LeadingWildcardLike { column: "c".into() },
+            Msg::FunctionOnIndexedColumn {
+                table: t(),
+                column: "c".into(),
+                function: "lower".into(),
+            },
+            Msg::UnindexedFilter {
                 table: t(),
                 columns: c(),
             },
