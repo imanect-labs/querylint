@@ -19,6 +19,7 @@ pub mod message;
 pub mod rules;
 pub mod runner;
 pub mod schema;
+pub mod sqlfile;
 
 pub use analyze::{check, Finding};
 pub use message::{Lang, Msg};

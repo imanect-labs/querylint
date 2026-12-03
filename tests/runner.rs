@@ -93,6 +93,36 @@ fn scans_tracked_sources_against_migrations() {
 }
 
 #[test]
+fn sql_files_are_linted_and_migrations_are_not() {
+    let repo = TempRepo::new("sqlfiles");
+    repo.write(
+        "db/migrations/0001_init.sql",
+        "CREATE TABLE node (id uuid, tenant_id text);\nDELETE FROM node;",
+    );
+    repo.write(
+        "db/queries/node.sql",
+        "-- name: Get :one\nSELECT id FROM node WHERE id = $1;\n",
+    );
+    let cfg = Config::parse(
+        r#"
+migrations = "db/migrations"
+sources = ["db/*.sql"]
+[[scope]]
+name = "tenant"
+columns = ["tenant_id"]
+allow_marker = "tenant-sql"
+"#,
+    )
+    .unwrap();
+    let r = scan(repo.root(), &cfg).unwrap();
+    // Only the query file is linted; the migration's DELETE is schema history, not a query.
+    assert_eq!((r.files, r.sites), (1, 1));
+    assert_eq!(r.violations.len(), 1);
+    let v = &r.violations[0];
+    assert_eq!((v.path.as_str(), v.line), ("db/queries/node.sql", 2));
+}
+
+#[test]
 fn missing_migrations_dir_is_an_error() {
     let repo = TempRepo::new("nomig");
     let cfg = Config::parse(CONFIG).unwrap();

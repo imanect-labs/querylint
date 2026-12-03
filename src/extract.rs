@@ -328,10 +328,15 @@ pub fn line_comments(src: &str) -> HashMap<usize, String> {
     out
 }
 
+/// Where a comment starts on the line: `//` (Rust), `--` or `/*` (SQL).
+fn comment_start(line: &str) -> Option<usize> {
+    ["//", "--", "/*"].iter().filter_map(|p| line.find(p)).min()
+}
+
 /// For `// querylint: allow(<rule>[, <rule>...]) <reason>`, the list of rules to suppress (rule IDs or pack names).
 /// `None` if the reason is empty (a reason is required).
 pub fn querylint_allow(comment: &str) -> Option<Vec<String>> {
-    let comment = &comment[comment.find("//")?..];
+    let comment = &comment[comment_start(comment)?..];
     let rest = &comment[comment.find("querylint")? + "querylint".len()..];
     let rest = rest.trim_start().strip_prefix(':')?.trim_start();
     let rest = rest.strip_prefix("allow(")?;
@@ -347,7 +352,7 @@ pub fn querylint_allow(comment: &str) -> Option<Vec<String>> {
 
 /// If the line has `// <marker>: allow(<reason>)`, the reason (non-empty).
 pub fn allow_reason<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
-    let comment = &line[line.find("//")?..];
+    let comment = &line[comment_start(line)?..];
     let rest = &comment[comment.find(marker)? + marker.len()..];
     let rest = rest.trim_start().strip_prefix(':')?.trim_start();
     let rest = rest.strip_prefix("allow(")?;
@@ -464,6 +469,14 @@ fn f() {
         assert_eq!(querylint_allow("// querylint: allow(scope)"), None);
         assert_eq!(querylint_allow("// querylint: allow() reason"), None);
         assert_eq!(querylint_allow("// tenant-sql: allow(x)"), None);
+        assert_eq!(
+            querylint_allow("-- querylint: allow(safety) one-off fix"),
+            Some(vec!["safety".into()])
+        );
+        assert_eq!(
+            allow_reason("/* tenant-sql: allow(gc) */", "tenant-sql"),
+            Some("gc")
+        );
         assert_eq!(
             querylint_allow("x // querylint:allow(scope)  why "),
             Some(vec!["scope".into()])

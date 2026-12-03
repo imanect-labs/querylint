@@ -10,6 +10,7 @@ use crate::extract::{allow_reason, extract, line_comments, querylint_allow, SqlS
 use crate::message::{Lang, Warning};
 use crate::rules::{Rule, Severities, Severity};
 use crate::schema::{Schema, ScopeSpec};
+use crate::sqlfile;
 
 /// Config file (TOML). Paths are relative to the repository root.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -150,20 +151,30 @@ pub fn scan(root: &Path, cfg: &Config) -> Result<Report, String> {
         severities: &severities,
     };
     let listing = String::from_utf8_lossy(&out.stdout);
-    for path in listing
-        .lines()
-        .filter(|p| Path::new(p).extension().is_some_and(|e| e == "rs"))
-    {
-        if cfg.skip_test_files && is_test_path(path) {
-            continue;
+    let migrations = format!("{}/", cfg.migrations.trim_end_matches('/'));
+    for path in listing.lines() {
+        let ext = Path::new(path).extension().and_then(|e| e.to_str());
+        match ext {
+            Some("rs") if !(cfg.skip_test_files && is_test_path(path)) => {
+                let src = read(root, path)?;
+                scan_file(path, &src, &checker, &mut report);
+            }
+            // Migrations define the schema; they are not application queries.
+            Some("sql") if !path.starts_with(&migrations) => {
+                let src = read(root, path)?;
+                scan_sql_file(path, &src, &checker, &mut report);
+            }
+            _ => {}
         }
-        let src = std::fs::read_to_string(root.join(path)).map_err(|e| format!("{path}: {e}"))?;
-        scan_file(path, &src, &checker, &mut report);
     }
     Ok(report)
 }
 
-/// Checks one file and appends the results to `report`.
+fn read(root: &Path, path: &str) -> Result<String, String> {
+    std::fs::read_to_string(root.join(path)).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Checks one Rust file and appends the results to `report`.
 pub fn scan_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Report) {
     report.files += 1;
     let x = match extract(src) {
@@ -188,33 +199,79 @@ pub fn scan_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Repo
         .collect();
     calls.sort_unstable();
     for site in &x.sites {
-        report.sites += 1;
-        let fp = fingerprint(&site.sql);
-        for f in check(&site.sql, checker.schema, checker.scopes) {
-            let severity = checker.severities.of(f.rule);
-            if severity == Severity::Off {
-                continue;
-            }
-            if allowed(&comments, &calls, site, &f, checker.scopes) {
-                report.allowed += 1;
-                continue;
-            }
-            let (line, snippet) = position(site, f.location);
-            report.violations.push(Violation {
-                path: path.to_string(),
-                line,
-                severity,
-                entry: Entry {
-                    path: path.to_string(),
-                    scope: f.scope.clone(),
-                    rule: f.rule,
-                    table: f.table.clone(),
-                    fingerprint: fp.clone(),
-                },
-                finding: f,
-                snippet,
+        let ranges = rust_allow_ranges(&calls, site);
+        check_site(path, site, &comments, &ranges, checker, report);
+    }
+}
+
+/// Checks one `.sql` file (one query per statement) and appends the results to `report`.
+pub fn scan_sql_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Report) {
+    report.files += 1;
+    let file = match sqlfile::split(src) {
+        Ok(f) => f,
+        Err(error) => {
+            report.warnings.push(Warning::Sql {
+                file: path.to_string(),
+                error,
             });
+            return;
         }
+    };
+    for st in &file.statements {
+        let site = SqlSite {
+            call_line: st.code_line,
+            sql_line: st.start_line,
+            via_const: false,
+            sql: st.sql.clone(),
+        };
+        // Comments between the previous statement and this one, at most 3 lines above it.
+        let lower = (st.previous_line + 1).max(st.code_line.saturating_sub(3));
+        check_site(
+            path,
+            &site,
+            &file.comments,
+            &[(lower, st.code_line)],
+            checker,
+            report,
+        );
+    }
+}
+
+/// Checks one query and records its findings.
+fn check_site(
+    path: &str,
+    site: &SqlSite,
+    comments: &HashMap<usize, String>,
+    ranges: &[(usize, usize)],
+    checker: &Checker<'_>,
+    report: &mut Report,
+) {
+    report.sites += 1;
+    let fp = fingerprint(&site.sql);
+    for f in check(&site.sql, checker.schema, checker.scopes) {
+        let severity = checker.severities.of(f.rule);
+        if severity == Severity::Off {
+            continue;
+        }
+        if allowed(comments, ranges, &f, checker.scopes) {
+            report.allowed += 1;
+            continue;
+        }
+        let (line, snippet) = position(site, f.location);
+        report.violations.push(Violation {
+            path: path.to_string(),
+            line,
+            severity,
+            entry: Entry {
+                path: path.to_string(),
+                scope: f.scope.clone(),
+                rule: f.rule,
+                table: f.table.clone(),
+                fingerprint: fp.clone(),
+            },
+            finding: f,
+            snippet,
+        });
     }
 }
 
@@ -231,8 +288,7 @@ pub fn scan_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Repo
 /// - If it refers to a `const`, from 3 lines before its definition to the definition's line (annotations on that SQL itself)
 fn allowed(
     comments: &HashMap<usize, String>,
-    calls: &[usize],
-    site: &SqlSite,
+    ranges: &[(usize, usize)],
     finding: &Finding,
     scopes: &[ScopeSpec],
 ) -> bool {
@@ -249,6 +305,13 @@ fn allowed(
             || querylint_allow(comment)
                 .is_some_and(|rules| rules.iter().any(|r| finding.rule.matches(r)))
     };
+    ranges
+        .iter()
+        .any(|&(a, b)| (a.max(1)..=b).any(|n| comments.get(&n).is_some_and(|l| allows(l))))
+}
+
+/// The lines searched for allow comments on a Rust call (see [`allowed`]).
+fn rust_allow_ranges(calls: &[usize], site: &SqlSite) -> Vec<(usize, usize)> {
     // The line after the nearest call above `line` (1 if none).
     let floor = |line: usize| {
         calls
@@ -265,8 +328,6 @@ fn allowed(
         ranges.push((site.call_line, site.sql_line));
     }
     ranges
-        .iter()
-        .any(|&(a, b)| (a.max(1)..=b).any(|n| comments.get(&n).is_some_and(|l| allows(l))))
 }
 
 /// The source line of a finding, and the line of SQL containing its location.
@@ -426,6 +487,30 @@ mod tests {
         m.insert("scope".to_string(), Severity::Off);
         let r = scan("a.rs", src, &only_scope(m));
         assert_eq!((r.violations.len(), r.allowed), (0, 0));
+    }
+
+    #[test]
+    fn sql_files_report_lines_and_honour_sql_comments() {
+        let (schema, scopes) = (schema(), scopes());
+        let severities = only_scope(BTreeMap::new());
+        let checker = Checker {
+            schema: &schema,
+            scopes: &scopes,
+            severities: &severities,
+        };
+        let src = "-- name: ok :one\nSELECT id FROM t WHERE tenant_id = $1;\n\n-- name: leak :many\nSELECT id\nFROM t;\n-- querylint: allow(scope) nightly report\nSELECT count(*) FROM t;\nSELECT 1 FROM t; -- tenant-sql: allow(trailing comment of this statement)\nDELETE FROM t;\n";
+        let mut r = Report::default();
+        scan_sql_file("queries/users.sql", src, &checker, &mut r);
+        assert_eq!((r.files, r.sites), (1, 5));
+        // An allow comment covers the statement below it, or the statement on its own line
+        // (trailing); it never carries over to the next statement (`DELETE FROM t`).
+        let lines: Vec<usize> = r.violations.iter().map(|v| v.line).collect();
+        assert_eq!(lines, vec![6, 10], "{:?}", r.violations);
+        assert_eq!(r.allowed, 2);
+        assert_eq!(r.violations[0].snippet, "FROM t");
+        let mut r = Report::default();
+        scan_sql_file("bad.sql", "SELECT 'unterminated", &checker, &mut r);
+        assert_eq!(r.warnings.len() + r.violations.len(), 1, "{r:?}");
     }
 
     #[test]
