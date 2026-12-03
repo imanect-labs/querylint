@@ -9,10 +9,8 @@ parser** ([libpg_query](https://github.com/pganalyze/libpg_query)), learns your 
 **migrations**, and checks what the query *means* — without connecting to a database.
 
 > **Status: pre-release (0.1 in progress).** The first rule pack (tenant / authorization scope) was
-> built for, and tested against, a production multi-tenant codebase (about 950 queries). Rule IDs,
-> configuration and messages will change
-> before 0.1. Diagnostic messages are currently in Japanese; English becomes the default in 0.1
-> (Japanese stays available).
+> built for, and tested against, a production multi-tenant codebase (about 950 queries).
+> Configuration and output may still change before 0.1.
 
 ## Why
 
@@ -47,19 +45,28 @@ scope column equals a bound parameter, or it reports the query.
 | sqlx (compile-time checks) | Whether queries type-check, against a live database |
 | **querylint** | What queries **mean** (authorization scope, and more to come), offline, from app code |
 
-## Rules (current: scope pack)
+## Rules
+
+Every rule has a stable ID, `<pack>/<name>`. Configure severities per rule or per pack, and exempt
+a query with an allow comment (see [Usage](#usage)).
+
+| Rule | What it reports |
+|---|---|
+| `syntax/parse-error` | SQL that PostgreSQL's parser rejects |
+
+### Scope pack (`scope/*`)
 
 Scopes are configurable: a tenant (`tenant_id`), an organization inside a tenant (`org`), or any
 other column that says whose a row is. A table is in a scope if its schema has the column.
 
 | Rule | What it reports |
 |---|---|
-| S0 | A scoped table referenced where querylint cannot analyze it (MERGE, LOCK, NATURAL JOIN, column aliases on a base table, PL/pgSQL bodies) — fail-closed |
-| S1 | A reference to a scoped table without `scope_column = <bound value>` as a top-level `AND` equality |
-| S2 | An INSERT into a scoped table that does not put a bound value into the scope column |
-| S3 | Rewriting a scope column (UPDATE SET, ON CONFLICT DO UPDATE SET) |
-| S4 | ON CONFLICT DO UPDATE whose conflict target lacks the scope column (can overwrite another scope's row) |
-| S5 | TRUNCATE of a scoped table |
+| `scope/unsupported` | A scoped table referenced where querylint cannot analyze it (MERGE, LOCK, NATURAL JOIN, column aliases on a base table, PL/pgSQL bodies) — fail-closed |
+| `scope/missing-predicate` | A reference to a scoped table without `scope_column = <bound value>` as a top-level `AND` equality |
+| `scope/insert-unbound` | An INSERT into a scoped table that does not put a bound value into the scope column |
+| `scope/column-write` | Rewriting a scope column (UPDATE SET, ON CONFLICT DO UPDATE SET) |
+| `scope/conflict-target` | ON CONFLICT DO UPDATE whose conflict target lacks the scope column (can overwrite another scope's row) |
+| `scope/truncate` | TRUNCATE of a scoped table |
 
 A *bound value* is a parameter (a cast on the parameter side is fine; a cast on the column side such
 as `tenant_id::varchar(1)` is not), a configured anchor function (e.g. `current_tenant()`), a column
@@ -84,6 +91,7 @@ to `$1`; enforce that at runtime (for example with PostgreSQL row-level security
 ```bash
 cargo install --git https://github.com/imanect-labs/querylint
 querylint --config querylint.toml
+#   --lang en|ja       output language (default: `lang` in the config, then LC_ALL / LANG, then English)
 #   --all              report every finding, ignoring the baseline (exit 0)
 #   --update-baseline  rewrite the baseline with the current findings
 #   --list-dynamic     list SQL built at runtime (format!, QueryBuilder) that cannot be checked
@@ -95,6 +103,10 @@ querylint --config querylint.toml
 migrations = "migrations"          # *.sql, applied in file-name order
 sources = ["src/*.rs"]             # git pathspecs of Rust sources
 baseline = "querylint-baseline.json"
+# lang = "ja"                      # output language (en / ja)
+
+[rules]                            # off / warn / error (default: error), by rule ID or pack
+"scope/truncate" = "warn"
 
 [[scope]]
 name = "tenant"
@@ -111,9 +123,13 @@ tenants = "the tenant registry itself"
 - **SQL** comes from the first argument of `sqlx::query*` calls: string literals, `concat!` of
   literals, and `const`s (resolved lexically, like Rust). `#[cfg(test)]`, `#[test]` and test files
   are skipped.
-- **Exceptions** are explicit: a line comment `// <allow_marker>: allow(<reason>)` within the three
-  lines above the call (a reason is required; comments above the previous call do not count).
-- **Baseline**: existing findings are recorded (by file, scope, rule, table and query fingerprint),
+- **Exceptions** are explicit: a line comment within the three lines above the call, either
+  `// querylint: allow(<rule or pack>[, ...]) <reason>` for any rule, or a scope's own
+  `// <allow_marker>: allow(<reason>)` for that scope's rules. A reason is required, and comments
+  above the previous call do not count.
+- **Severities**: `error` findings fail the run (unless baselined); `warn` findings are printed on
+  every run but never fail and never enter the baseline; `off` disables the rule.
+- **Baseline**: existing `error` findings are recorded (by file, scope, rule, table and query fingerprint),
   so CI fails only on **new** findings — and on findings that were fixed but are still listed
   (a ratchet).
 

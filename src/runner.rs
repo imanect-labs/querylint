@@ -1,16 +1,19 @@
 //! 設定を読み、migration からスキーマを作り、ソースの SQL を全部検査する。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Command;
 
 use crate::analyze::{check, Finding};
 use crate::baseline::{fingerprint, Entry};
-use crate::extract::{allow_reason, extract, line_comments, SqlSite};
+use crate::extract::{allow_reason, extract, line_comments, querylint_allow, SqlSite};
+use crate::message::{Lang, Warning};
+use crate::rules::{Rule, Severities, Severity};
 use crate::schema::{Schema, ScopeSpec};
 
 /// 設定ファイル（TOML）。パスはリポジトリのルートからの相対。
 #[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// migration（`*.sql`）のディレクトリ。ファイル名の順に適用する。
     pub migrations: String,
@@ -21,7 +24,12 @@ pub struct Config {
     pub skip_test_files: bool,
     /// ベースラインのファイル（無ければ全指摘で落とす）。
     pub baseline: Option<String>,
-    #[serde(rename = "scope")]
+    /// 出力の言語（`en` / `ja`）。無ければ `--lang`・環境変数・英語の順。
+    pub lang: Option<Lang>,
+    /// 規則 ID かパック名 → 重さ（`off` / `warn` / `error`）。
+    #[serde(default)]
+    pub rules: BTreeMap<String, Severity>,
+    #[serde(default, rename = "scope")]
     pub scopes: Vec<ScopeSpec>,
 }
 
@@ -31,11 +39,15 @@ fn yes() -> bool {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let c: Config = toml::from_str(text).map_err(|e| format!("設定を読めない: {e}"))?;
-        if c.scopes.is_empty() {
-            return Err("設定に [[scope]] が 1 つも無い".into());
-        }
+        let c: Config =
+            toml::from_str(text).map_err(|e| format!("cannot read the configuration: {e}"))?;
+        c.severities()?;
         Ok(c)
+    }
+
+    /// `[rules]` の重さ（未知の規則名は `Err`）。
+    pub fn severities(&self) -> Result<Severities, String> {
+        Severities::new(self.rules.clone())
     }
 }
 
@@ -44,6 +56,7 @@ impl Config {
 pub struct Violation {
     pub path: String,
     pub line: usize,
+    pub severity: Severity,
     pub finding: Finding,
     pub entry: Entry,
     /// 指摘位置を含む SQL の 1 行。
@@ -63,14 +76,21 @@ pub struct Report {
     /// 注記で外した指摘の数。
     pub allowed: usize,
     pub violations: Vec<Violation>,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<Warning>,
+}
+
+/// 1 ファイルを検査するのに要るもの。
+pub struct Checker<'a> {
+    pub schema: &'a Schema,
+    pub scopes: &'a [ScopeSpec],
+    pub severities: &'a Severities,
 }
 
 /// migration からスキーマを作る。
 pub fn load_schema(
     root: &Path,
     cfg: &Config,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Schema, String> {
     let dir = root.join(&cfg.migrations);
     let mut files: Vec<_> = std::fs::read_dir(&dir)
@@ -85,7 +105,8 @@ pub fn load_schema(
         let sql = std::fs::read_to_string(&f).map_err(|e| format!("{}: {e}", f.display()))?;
         let mut w = Vec::new();
         schema.apply_ddl(&sql, &mut w);
-        warnings.extend(w.into_iter().map(|m| format!("{}: {m}", f.display())));
+        let name = f.display().to_string();
+        warnings.extend(w.into_iter().map(|m| m.in_file(&name)));
     }
     Ok(schema)
 }
@@ -103,6 +124,7 @@ pub fn is_test_path(path: &str) -> bool {
 pub fn scan(root: &Path, cfg: &Config) -> Result<Report, String> {
     let mut report = Report::default();
     let schema = load_schema(root, cfg, &mut report.warnings)?;
+    let severities = cfg.severities()?;
     report.tables = schema.len();
     report.scoped = cfg
         .scopes
@@ -115,13 +137,18 @@ pub fn scan(root: &Path, cfg: &Config) -> Result<Report, String> {
         .args(&cfg.sources)
         .current_dir(root)
         .output()
-        .map_err(|e| format!("git ls-files を実行できない: {e}"))?;
+        .map_err(|e| format!("cannot run git ls-files: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "git ls-files が失敗した: {}",
+            "git ls-files failed: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
+    let checker = Checker {
+        schema: &schema,
+        scopes: &cfg.scopes,
+        severities: &severities,
+    };
     let listing = String::from_utf8_lossy(&out.stdout);
     for path in listing
         .lines()
@@ -131,24 +158,21 @@ pub fn scan(root: &Path, cfg: &Config) -> Result<Report, String> {
             continue;
         }
         let src = std::fs::read_to_string(root.join(path)).map_err(|e| format!("{path}: {e}"))?;
-        scan_file(path, &src, &schema, &cfg.scopes, &mut report);
+        scan_file(path, &src, &checker, &mut report);
     }
     Ok(report)
 }
 
 /// 1 ファイルを検査して `report` に積む。
-pub fn scan_file(
-    path: &str,
-    src: &str,
-    schema: &Schema,
-    scopes: &[ScopeSpec],
-    report: &mut Report,
-) {
+pub fn scan_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Report) {
     report.files += 1;
     let x = match extract(src) {
         Ok(x) => x,
         Err(e) => {
-            report.warnings.push(format!("{path}: {e}"));
+            report.warnings.push(Warning::Rust {
+                file: path.to_string(),
+                error: e,
+            });
             return;
         }
     };
@@ -166,8 +190,12 @@ pub fn scan_file(
     for site in &x.sites {
         report.sites += 1;
         let fp = fingerprint(&site.sql);
-        for f in check(&site.sql, schema, scopes) {
-            if allowed(&comments, &calls, site, &f.scope, scopes) {
+        for f in check(&site.sql, checker.schema, checker.scopes) {
+            let severity = checker.severities.of(f.rule);
+            if severity == Severity::Off {
+                continue;
+            }
+            if allowed(&comments, &calls, site, &f, checker.scopes) {
                 report.allowed += 1;
                 continue;
             }
@@ -175,6 +203,7 @@ pub fn scan_file(
             report.violations.push(Violation {
                 path: path.to_string(),
                 line,
+                severity,
                 entry: Entry {
                     path: path.to_string(),
                     scope: f.scope.clone(),
@@ -189,26 +218,37 @@ pub fn scan_file(
     }
 }
 
-/// その呼び出しの注記があるか。探すのは次の範囲だけ（別の呼び出しに付けた注記を拾わないよう、直前の
-/// 呼び出しの行より上へは遡らない）:
+/// その呼び出しの注記が指摘を外すか。注記は 2 通り:
+///
+/// - `// querylint: allow(<規則 ID かパック名>, ...) <理由>`（どの規則にも使える）
+/// - スコープの規則なら、そのスコープの `// <allow_marker>: allow(<理由>)`（SQL を読めない指摘は
+///   どのスコープの注記でも外せる）
+///
+/// 探すのは次の範囲だけ（別の呼び出しに付けた注記を拾わないよう、直前の呼び出しの行より上へは遡らない）:
 ///
 /// - 呼び出しの直前 3 行から呼び出しの行まで
 /// - リテラルが呼び出しより後の行から始まるなら、呼び出しの行からリテラルの開始行まで
 /// - `const` を指すなら、その定義の直前 3 行から定義の行まで（その SQL 自体への注記）
-///
-/// SQL を読めない指摘（スコープ `*`）はどのスコープの注記でも外せる。
 fn allowed(
     comments: &HashMap<usize, String>,
     calls: &[usize],
     site: &SqlSite,
-    scope: &str,
+    finding: &Finding,
     scopes: &[ScopeSpec],
 ) -> bool {
     let markers: Vec<&str> = scopes
         .iter()
-        .filter(|s| scope == "*" || s.name == scope)
+        .filter(|s| {
+            (finding.rule.pack() == "scope" && s.name == finding.scope)
+                || finding.rule == Rule::ParseError
+        })
         .map(|s| s.allow_marker.as_str())
         .collect();
+    let allows = |comment: &str| {
+        markers.iter().any(|m| allow_reason(comment, m).is_some())
+            || querylint_allow(comment)
+                .is_some_and(|rules| rules.iter().any(|r| finding.rule.matches(r)))
+    };
     // `line` より上で一番近い呼び出しの次の行（無ければ 1）。
     let floor = |line: usize| {
         calls
@@ -224,13 +264,9 @@ fn allowed(
     } else if site.sql_line > site.call_line {
         ranges.push((site.call_line, site.sql_line));
     }
-    ranges.iter().any(|&(a, b)| {
-        (a.max(1)..=b).any(|n| {
-            comments
-                .get(&n)
-                .is_some_and(|l| markers.iter().any(|m| allow_reason(l, m).is_some()))
-        })
-    })
+    ranges
+        .iter()
+        .any(|&(a, b)| (a.max(1)..=b).any(|n| comments.get(&n).is_some_and(|l| allows(l))))
 }
 
 /// 指摘のソース上の行と、その位置を含む SQL の 1 行。
@@ -284,9 +320,38 @@ mod tests {
         s
     }
 
+    fn scan(path: &str, src: &str, severities: &Severities) -> Report {
+        let (schema, scopes) = (schema(), scopes());
+        let checker = Checker {
+            schema: &schema,
+            scopes: &scopes,
+            severities,
+        };
+        let mut r = Report::default();
+        scan_file(path, src, &checker, &mut r);
+        r
+    }
+
+    fn default_scan(path: &str, src: &str) -> Report {
+        scan(path, src, &Severities::default())
+    }
+
     #[test]
-    fn config_requires_scope() {
-        assert!(Config::parse("migrations = \"m\"\nsources = []").is_err());
+    fn config_parses_and_validates_rules() {
+        assert!(Config::parse("migrations = \"m\"\nsources = []\nbogus = 1").is_err());
+        assert!(Config::parse(
+            "migrations = \"m\"\nsources = []\n[rules]\n\"scope/typo\" = \"off\""
+        )
+        .is_err());
+        let c = Config::parse(
+            "migrations = \"m\"\nsources = []\nlang = \"ja\"\n[rules]\nscope = \"warn\"",
+        )
+        .unwrap();
+        assert_eq!(c.lang, Some(Lang::Ja));
+        assert_eq!(
+            c.severities().unwrap().of(Rule::ScopeTruncate),
+            Severity::Warn
+        );
         let c = Config::parse(
             "migrations = \"m\"\nsources = [\"a\"]\n[[scope]]\nname = \"tenant\"\ncolumns = [\"tenant_id\"]\nallow_marker = \"tenant-sql\"\n",
         )
@@ -298,8 +363,7 @@ mod tests {
     #[test]
     fn scan_file_reports_and_honours_allow() {
         let src = "fn f() {\n    sqlx::query(\"SELECT id\\nFROM t WHERE id = $1\");\n    // tenant-sql: allow(横断の保守)\n    sqlx::query(\"DELETE FROM t\");\n    sqlx::query(&x);\n}\n";
-        let mut r = Report::default();
-        scan_file("crates/a/src/x.rs", src, &schema(), &scopes(), &mut r);
+        let r = default_scan("crates/a/src/x.rs", src);
         assert_eq!(r.sites, 2);
         assert_eq!(r.allowed, 1);
         assert_eq!(r.dynamic, vec![("crates/a/src/x.rs".to_string(), 5)]);
@@ -313,8 +377,7 @@ mod tests {
     fn allow_does_not_bleed_into_neighbouring_calls() {
         // 注記は直後の呼び出しだけに効く。次の呼び出し・下の const を使う呼び出しには効かない。
         let src = "fn a() { sqlx::query(WIPE); }\nfn g() {\n    // tenant-sql: allow(GC)\n    sqlx::query(\"DELETE FROM t WHERE id = $1\");\n    sqlx::query(\"DELETE FROM t\");\n}\nconst WIPE: &str = \"DELETE FROM t\";\n";
-        let mut r = Report::default();
-        scan_file("x.rs", src, &schema(), &scopes(), &mut r);
+        let r = default_scan("x.rs", src);
         assert_eq!(r.sites, 3);
         assert_eq!(r.allowed, 1, "{:?}", r.violations);
         let lines: Vec<usize> = r.violations.iter().map(|v| v.line).collect();
@@ -322,24 +385,39 @@ mod tests {
         assert_eq!(lines, vec![7, 5]);
         // const の定義に付けた注記はその const を使う呼び出しに効く。
         let src = "fn a() { sqlx::query(WIPE); }\n// tenant-sql: allow(全テナントの掃除)\nconst WIPE: &str = \"DELETE FROM t\";\n";
-        let mut r = Report::default();
-        scan_file("y.rs", src, &schema(), &scopes(), &mut r);
+        let r = default_scan("y.rs", src);
         assert_eq!((r.allowed, r.violations.len()), (1, 0));
     }
 
     #[test]
     fn allow_inside_a_string_does_not_count() {
         let src = "fn f() {\n    sqlx::query(\"SELECT tenant_id, '// tenant-sql: allow(example)' FROM t\");\n}\n";
-        let mut r = Report::default();
-        scan_file("z.rs", src, &schema(), &scopes(), &mut r);
+        let r = default_scan("z.rs", src);
         assert_eq!((r.allowed, r.violations.len()), (0, 1));
     }
 
     #[test]
     fn unreadable_source_is_a_warning() {
-        let mut r = Report::default();
-        scan_file("x.rs", "fn (", &schema(), &scopes(), &mut r);
+        let r = default_scan("x.rs", "fn (");
         assert_eq!(r.warnings.len(), 1);
+    }
+
+    #[test]
+    fn severities_and_generic_allow() {
+        let src = "fn f() {\n    sqlx::query(\"DELETE FROM t\");\n    // querylint: allow(scope/missing-predicate) nightly purge\n    sqlx::query(\"DELETE FROM t WHERE id = $1\");\n    // querylint: allow(scope)\n    sqlx::query(\"SELECT id FROM t\");\n}\n";
+        let r = default_scan("a.rs", src);
+        // 理由の無い注記は効かない。
+        assert_eq!(r.allowed, 1);
+        assert_eq!(r.violations.len(), 2);
+        assert!(r.violations.iter().all(|v| v.severity == Severity::Error));
+        let mut m = BTreeMap::new();
+        m.insert("scope/missing-predicate".to_string(), Severity::Warn);
+        let r = scan("a.rs", src, &Severities::new(m).unwrap());
+        assert!(r.violations.iter().all(|v| v.severity == Severity::Warn));
+        let mut m = BTreeMap::new();
+        m.insert("scope".to_string(), Severity::Off);
+        let r = scan("a.rs", src, &Severities::new(m).unwrap());
+        assert_eq!((r.violations.len(), r.allowed), (0, 0));
     }
 
     #[test]

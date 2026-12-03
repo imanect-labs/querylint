@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::ast::{self, field, int, list, node, node_of, sval, text};
+use crate::message::Warning;
 
 /// スコープ（行の帰属先）の定義。例: tenant（`tenant_id` か `tenant_int`）・org（`org`）。
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -102,20 +103,26 @@ impl Schema {
     }
 
     /// DDL（1 ファイル分）を適用する。読めない文は `warnings` に積んで飛ばす。
-    pub fn apply_ddl(&mut self, sql: &str, warnings: &mut Vec<String>) {
+    pub fn apply_ddl(&mut self, sql: &str, warnings: &mut Vec<Warning>) {
         let stmts = match pg_query::parse(sql) {
             Ok(r) => vec![r],
             // ファイル全体が読めなければ文ごとに分けて、読める文だけ適用する。
             Err(e) => pg_query::split_with_scanner(sql)
                 .unwrap_or_else(|_| {
-                    warnings.push(format!("DDL を読めない（文に分けることもできない）: {e}"));
+                    warnings.push(Warning::DdlUnsplittable {
+                        file: String::new(),
+                        error: e.to_string(),
+                    });
                     Vec::new()
                 })
                 .into_iter()
                 .filter_map(|s| match pg_query::parse(s) {
                     Ok(r) => Some(r),
                     Err(e) => {
-                        warnings.push(format!("DDL を読めない: {e}"));
+                        warnings.push(Warning::Ddl {
+                            file: String::new(),
+                            error: e.to_string(),
+                        });
                         None
                     }
                 })

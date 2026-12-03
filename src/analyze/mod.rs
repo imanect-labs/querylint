@@ -1,15 +1,15 @@
-//! SQL 1 本を検査する（規則 S0〜S5）。
+//! SQL 1 本を検査する（スコープの規則・`scope/*`）。
 //!
 //! | 規則 | 内容 |
 //! |---|---|
-//! | S0 | 解析できない位置・構文でスコープ表を参照している（fail-closed）／SQL を読めない |
-//! | S1 | スコープ表の参照（FROM・JOIN・CTE・サブクエリ、SELECT・UPDATE・DELETE）に、スコープ列が束縛済みの値に等しいという条件が無い |
-//! | S2 | スコープ表への INSERT が、スコープ列に束縛済みの値を入れていない |
-//! | S3 | スコープ列を書き換えている（UPDATE の SET・ON CONFLICT DO UPDATE の SET） |
-//! | S4 | ON CONFLICT DO UPDATE の衝突対象にスコープ列が無い（別スコープの行を更新し得る） |
-//! | S5 | スコープ表の TRUNCATE |
+//! | `scope/unsupported` | 解析できない位置・構文でスコープ表を参照している（fail-closed）／SQL を読めない |
+//! | `scope/missing-predicate` | スコープ表の参照（FROM・JOIN・CTE・サブクエリ、SELECT・UPDATE・DELETE）に、スコープ列が束縛済みの値に等しいという条件が無い |
+//! | `scope/insert-unbound` | スコープ表への INSERT が、スコープ列に束縛済みの値を入れていない |
+//! | `scope/column-write` | スコープ列を書き換えている（UPDATE の SET・ON CONFLICT DO UPDATE の SET） |
+//! | `scope/conflict-target` | ON CONFLICT DO UPDATE の衝突対象にスコープ列が無い（別スコープの行を更新し得る） |
+//! | `scope/truncate` | スコープ表の TRUNCATE |
 //!
-//! S1 の「条件」は、トップレベルの `AND` の項にある等式だけ（`OR`・`NOT` の下、`!=`・`IS NOT NULL`・
+//! `scope/missing-predicate` の「条件」は、トップレベルの `AND` の項にある等式だけ（`OR`・`NOT` の下、`!=`・`IS NOT NULL`・
 //! `= ANY(...)` は条件とみなさない）。JOIN の等式による伝播（`o.tenant_id = u.tenant_id AND
 //! u.tenant_id = $1`）と、相関サブクエリの外側の列（`EXISTS (... WHERE x.tenant_id = o.tenant_id)`）は
 //! 認める。外部結合では ON の条件が効く側（LEFT JOIN の右側）にだけその ON を使う。サブクエリ・CTE は
@@ -26,33 +26,29 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use crate::ast::{field, list};
+use crate::message::{Lang, Msg};
+use crate::rules::Rule;
 use crate::schema::{relname, Schema, ScopeSpec};
 use level::Ctx;
-
-/// 規則。
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum Rule {
-    S0,
-    S1,
-    S2,
-    S3,
-    S4,
-    S5,
-}
 
 /// 指摘 1 件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub rule: Rule,
-    /// スコープ名（SQL を読めないときは `*`）。
+    /// スコープ名（スコープに属さない規則・SQL を読めないときは空）。
     pub scope: String,
     /// 対象の表（分からなければ空）。
     pub table: String,
     /// SQL 中のバイト位置。
     pub location: Option<usize>,
-    pub message: String,
+    pub msg: Msg,
+}
+
+impl Finding {
+    /// 指摘の文言。
+    pub fn message(&self, lang: Lang) -> String {
+        self.msg.render(lang)
+    }
 }
 
 /// SQL を検査する。`scopes` のそれぞれについて独立に判定する。
@@ -64,11 +60,11 @@ pub fn check(sql: &str, schema: &Schema, scopes: &[ScopeSpec]) -> Vec<Finding> {
         Ok(t) => t,
         Err(e) => {
             return vec![Finding {
-                rule: Rule::S0,
-                scope: "*".into(),
+                rule: Rule::ParseError,
+                scope: String::new(),
                 table: String::new(),
                 location: None,
-                message: format!("SQL を読めない: {e}"),
+                msg: Msg::ParseError { error: e },
             }];
         }
     };
@@ -98,13 +94,13 @@ pub(crate) struct Analyzer<'a> {
 }
 
 impl Analyzer<'_> {
-    fn report(&mut self, rule: Rule, table: &str, location: Option<usize>, message: String) {
+    fn report(&mut self, rule: Rule, table: &str, location: Option<usize>, msg: Msg) {
         self.findings.push(Finding {
             rule,
             scope: self.ctx.scope.name.clone(),
             table: table.to_string(),
             location,
-            message,
+            msg,
         });
     }
 
@@ -122,13 +118,14 @@ impl Analyzer<'_> {
             }
             let table = relname(rv);
             if self.ctx.scope_col(&table).is_some() {
+                let msg = Msg::Unanalyzable {
+                    table: table.clone(),
+                };
                 self.report(
-                    Rule::S0,
+                    Rule::ScopeUnsupported,
                     &table,
                     crate::ast::location(rv),
-                    format!(
-                        "表 `{table}` を解析できない位置・構文で参照している（MERGE・LOCK・未対応の構文など）"
-                    ),
+                    msg,
                 );
             }
         }

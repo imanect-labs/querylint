@@ -15,8 +15,12 @@ pub mod analyze;
 mod ast;
 pub mod baseline;
 pub mod extract;
+pub mod message;
+pub mod rules;
 pub mod runner;
 pub mod schema;
 
-pub use analyze::{check, Finding, Rule};
+pub use analyze::{check, Finding};
+pub use message::{Lang, Msg};
+pub use rules::{Rule, Severity};
 pub use schema::{Schema, ScopeSpec};

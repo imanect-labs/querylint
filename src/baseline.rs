@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::analyze::Rule;
+use crate::rules::Rule;
 
 /// 指摘の識別子。
 #[derive(
@@ -19,6 +19,9 @@ pub struct Entry {
     pub fingerprint: String,
 }
 
+/// ベースラインの形式の版。規則を ID（`scope/missing-predicate` 等）で持つのが 2。
+const VERSION: u32 = 2;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct File {
     version: u32,
@@ -27,9 +30,13 @@ struct File {
 
 /// ベースラインを読む。
 pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
-    let f: File = serde_json::from_str(text).map_err(|e| format!("ベースラインを読めない: {e}"))?;
-    if f.version != 1 {
-        return Err(format!("未対応のベースライン version: {}", f.version));
+    let f: File =
+        serde_json::from_str(text).map_err(|e| format!("cannot read the baseline: {e}"))?;
+    if f.version != VERSION {
+        return Err(format!(
+            "unsupported baseline version {} (expected {VERSION}; regenerate it with --update-baseline)",
+            f.version
+        ));
     }
     Ok(f.entries)
 }
@@ -39,7 +46,7 @@ pub fn render(entries: &[Entry]) -> Result<String, String> {
     let mut entries = entries.to_vec();
     entries.sort();
     let f = File {
-        version: 1,
+        version: VERSION,
         entries,
     };
     let mut s = serde_json::to_string_pretty(&f).map_err(|e| e.to_string())?;
@@ -88,7 +95,7 @@ mod tests {
         Entry {
             path: path.into(),
             scope: "tenant".into(),
-            rule: Rule::S1,
+            rule: Rule::ScopeMissingPredicate,
             table: "t".into(),
             fingerprint: "f".into(),
         }
@@ -105,7 +112,7 @@ mod tests {
     fn render_parse_roundtrip_and_version_check() {
         let text = render(&[e("b"), e("a")]).unwrap();
         assert_eq!(parse(&text).unwrap(), vec![e("a"), e("b")]);
-        assert!(parse(r#"{"version":2,"entries":[]}"#).is_err());
+        assert!(parse(r#"{"version":1,"entries":[]}"#).is_err());
         assert!(parse("{").is_err());
     }
 

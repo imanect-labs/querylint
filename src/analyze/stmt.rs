@@ -3,8 +3,10 @@
 use serde_json::Value;
 
 use super::level::{conjuncts, Key, Level, OutCol, OutCols, Rel, RelKind, UnionFind};
-use super::{Analyzer, Rule};
+use super::Analyzer;
 use crate::ast::{self, field, int, list, location, node, node_of, svals, text};
+use crate::message::Msg;
+use crate::rules::Rule;
 use crate::schema::relname;
 
 /// 見えている CTE（名前と出力列）。
@@ -67,12 +69,7 @@ impl Analyzer<'_> {
             "ExplainStmt" => self.statement(field(body, "query")?, parent, ctes),
             // PL/pgSQL の本体は文字列なので中の SQL を検査できない（fail-closed）。
             "DoStmt" | "CreateFunctionStmt" => {
-                self.report(
-                    Rule::S0,
-                    "",
-                    None,
-                    "PL/pgSQL の本体（DO・CREATE FUNCTION）の中の SQL は検査できない".into(),
-                );
+                self.report(Rule::ScopeUnsupported, "", None, Msg::PlpgsqlBody);
                 None
             }
             // それ以外の文（DDL・LOCK・MERGE 等）は解析しない。スコープ表に触れていれば完全性検査が S0 にする。
@@ -270,45 +267,39 @@ impl Analyzer<'_> {
         if scope_cols.is_empty() {
             return Vec::new();
         }
-        let shown = scope_cols.join(" / ");
+        let columns = scope_cols.to_vec();
         if cols.is_empty() {
-            self.report(
-                Rule::S2,
-                table,
-                loc,
-                format!("表 `{table}` への INSERT が列リストを省略している（`{shown}` に入れる値を確かめられない）"),
-            );
+            let msg = Msg::InsertColumnListOmitted {
+                table: table.to_string(),
+                columns,
+            };
+            self.report(Rule::ScopeInsertUnbound, table, loc, msg);
             return Vec::new();
         }
         let present: Vec<usize> = (0..cols.len())
             .filter(|&i| scope_cols.contains(&cols[i]))
             .collect();
         if present.is_empty() {
-            self.report(
-                Rule::S2,
-                table,
-                loc,
-                format!("表 `{table}` への INSERT の列リストに `{shown}` が無い"),
-            );
+            let msg = Msg::InsertColumnMissing {
+                table: table.to_string(),
+                columns,
+            };
+            self.report(Rule::ScopeInsertUnbound, table, loc, msg);
             return Vec::new();
         }
-        let bad: Vec<&str> = present
+        let bad: Vec<String> = present
             .iter()
             .filter(|&&i| !outs.and_then(|o| o.get(i)).is_some_and(|o| o.anchored))
-            .map(|&i| cols[i].as_str())
+            .map(|&i| cols[i].clone())
             .collect();
         if bad.is_empty() {
             return present.iter().map(|&i| cols[i].clone()).collect();
         }
-        self.report(
-            Rule::S2,
-            table,
-            loc,
-            format!(
-                "表 `{table}` への INSERT で `{}` に入れる値がパラメータ（束縛済みの値）でない",
-                bad.join(" / ")
-            ),
-        );
+        let msg = Msg::InsertUnbound {
+            table: table.to_string(),
+            columns: bad,
+        };
+        self.report(Rule::ScopeInsertUnbound, table, loc, msg);
         Vec::new()
     }
 
@@ -335,18 +326,20 @@ impl Analyzer<'_> {
         if elems.iter().any(|e| scope_cols.contains(e)) {
             return true;
         }
-        let c = scope_cols.join(" / ");
         let msg = if conname.is_empty() {
-            format!(
-                "表 `{table}` の ON CONFLICT DO UPDATE の衝突対象（{}）に `{c}` が無い（別スコープの行を更新し得る）",
-                elems.join(", ")
-            )
+            Msg::ConflictTarget {
+                table: table.to_string(),
+                target: elems,
+                columns: scope_cols.to_vec(),
+            }
         } else {
-            format!(
-                "表 `{table}` の ON CONFLICT ON CONSTRAINT `{conname}` は衝突対象の列を確かめられない（列で書けば `{c}` を含むか判定できる）"
-            )
+            Msg::ConflictConstraint {
+                table: table.to_string(),
+                constraint: conname.to_string(),
+                columns: scope_cols.to_vec(),
+            }
         };
-        self.report(Rule::S4, table, loc, msg);
+        self.report(Rule::ScopeConflictTarget, table, loc, msg);
         false
     }
 
@@ -363,12 +356,11 @@ impl Analyzer<'_> {
             };
             let c = text(r, "name").to_lowercase();
             if scope_cols.contains(&c) {
-                self.report(
-                    Rule::S3,
-                    table,
-                    loc,
-                    format!("表 `{table}` のスコープ列 `{c}` を書き換えている"),
-                );
+                let msg = Msg::ScopeColumnWrite {
+                    table: table.to_string(),
+                    column: c,
+                };
+                self.report(Rule::ScopeColumnWrite, table, loc, msg);
             }
         }
     }
@@ -437,12 +429,10 @@ impl Analyzer<'_> {
             self.visit(rv);
             let table = relname(rv);
             if !self.ctx.scope_cols(&table).is_empty() {
-                self.report(
-                    Rule::S5,
-                    &table,
-                    location(rv),
-                    format!("スコープ表 `{table}` を TRUNCATE している（全スコープの行が消える）"),
-                );
+                let msg = Msg::Truncate {
+                    table: table.clone(),
+                };
+                self.report(Rule::ScopeTruncate, &table, location(rv), msg);
             }
         }
     }
@@ -523,21 +513,13 @@ impl Analyzer<'_> {
             if cols.is_empty() {
                 continue;
             }
-            let c = cols.join(" / ");
-            let shown = if rel.name == *table {
-                format!("`{table}`")
-            } else {
-                format!("`{table}`（別名 `{}`）", rel.name)
+            let msg = Msg::MissingPredicate {
+                table: table.clone(),
+                alias: (rel.name != *table).then(|| rel.name.clone()),
+                columns: cols.iter().map(|c| (*c).to_string()).collect(),
             };
             let (table, loc) = (table.clone(), rel.location);
-            self.report(
-                Rule::S1,
-                &table,
-                loc,
-                format!(
-                    "表 {shown} の参照に `{c} = <パラメータ>` の条件が無い（AND の項にある等式と、その JOIN による伝播だけを条件とみなす）"
-                ),
-            );
+            self.report(Rule::ScopeMissingPredicate, &table, loc, msg);
         }
         (level, built)
     }
@@ -569,12 +551,10 @@ impl Analyzer<'_> {
                         let renamed =
                             field(rv, "alias").is_some_and(|a| !list(a, "colnames").is_empty());
                         if renamed && !self.ctx.scope_cols(&table).is_empty() {
-                            self.report(
-                                Rule::S0,
-                                &table,
-                                location(rv),
-                                format!("表 `{table}` に列エイリアスを付けている（スコープ列の対応を確かめられない）"),
-                            );
+                            let msg = Msg::ColumnAlias {
+                                table: table.clone(),
+                            };
+                            self.report(Rule::ScopeUnsupported, &table, location(rv), msg);
                         }
                         base_rel(rv, &table)
                     }
@@ -668,12 +648,10 @@ impl Analyzer<'_> {
                 if let RelKind::Base { table } = &level.rels[i].kind {
                     if !self.ctx.scope_cols(table).is_empty() {
                         let (table, loc) = (table.clone(), level.rels[i].location);
-                        self.report(
-                            Rule::S0,
-                            &table,
-                            loc,
-                            format!("表 `{table}` を NATURAL JOIN で結合している（結合列を確かめられない）"),
-                        );
+                        let msg = Msg::NaturalJoin {
+                            table: table.clone(),
+                        };
+                        self.report(Rule::ScopeUnsupported, &table, loc, msg);
                     }
                 }
             }
