@@ -91,6 +91,12 @@ pub enum Msg {
     NotInSubquery { column: Option<String> },
     /// LIMIT / OFFSET without ORDER BY.
     LimitWithoutOrder,
+    /// A table that no migration creates.
+    UnknownTable { table: String },
+    /// A column the table does not have.
+    UnknownColumn { table: String, column: String },
+    /// An INSERT that omits NOT NULL columns without defaults.
+    InsertMissingNotNull { table: String, columns: Vec<String> },
 }
 
 fn either(cols: &[String]) -> String {
@@ -293,6 +299,26 @@ impl Msg {
             (Msg::LimitWithoutOrder, Ja) => {
                 "ORDER BY の無い LIMIT / OFFSET（どの行が返るかは決まらない）".into()
             }
+            (Msg::UnknownTable { table }, En) => {
+                format!("table `{table}` is not created by any migration")
+            }
+            (Msg::UnknownTable { table }, Ja) => {
+                format!("表 `{table}` はどの migration でも作られていない")
+            }
+            (Msg::UnknownColumn { table, column }, En) => {
+                format!("table `{table}` has no column `{column}`")
+            }
+            (Msg::UnknownColumn { table, column }, Ja) => {
+                format!("表 `{table}` に列 `{column}` は無い")
+            }
+            (Msg::InsertMissingNotNull { table, columns }, En) => format!(
+                "INSERT into `{table}` omits {}, which are NOT NULL without a default (the INSERT fails)",
+                either(columns).replace(" / ", ", ")
+            ),
+            (Msg::InsertMissingNotNull { table, columns }, Ja) => format!(
+                "表 `{table}` への INSERT が {} を入れていない（NOT NULL で既定値が無いので失敗する）",
+                either(columns).replace(" / ", "・")
+            ),
         }
     }
 }
@@ -550,6 +576,15 @@ mod tests {
             },
             Msg::NotInSubquery { column: None },
             Msg::LimitWithoutOrder,
+            Msg::UnknownTable { table: t() },
+            Msg::UnknownColumn {
+                table: t(),
+                column: "c".into(),
+            },
+            Msg::InsertMissingNotNull {
+                table: t(),
+                columns: c(),
+            },
         ]
     }
 

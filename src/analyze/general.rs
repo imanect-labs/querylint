@@ -369,7 +369,7 @@ fn drop_names(body: &Value) -> Vec<String> {
 }
 
 /// Collects every CTE name in the statement.
-fn collect_cte_names(v: &Value, out: &mut HashSet<String>) {
+pub(super) fn collect_cte_names(v: &Value, out: &mut HashSet<String>) {
     match v {
         Value::Object(m) => {
             if let Some(cte) = m.get("CommonTableExpr") {

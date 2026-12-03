@@ -38,6 +38,12 @@ pub enum Rule {
     CorrectnessNotInSubquery,
     /// LIMIT / OFFSET without ORDER BY (which rows come back is unspecified).
     CorrectnessLimitWithoutOrder,
+    /// A table that no migration creates.
+    SchemaUnknownTable,
+    /// A column the table does not have.
+    SchemaUnknownColumn,
+    /// An INSERT that omits a NOT NULL column without a default.
+    SchemaInsertMissingNotNull,
 }
 
 impl Rule {
@@ -57,6 +63,9 @@ impl Rule {
         Rule::CorrectnessNullComparison,
         Rule::CorrectnessNotInSubquery,
         Rule::CorrectnessLimitWithoutOrder,
+        Rule::SchemaUnknownTable,
+        Rule::SchemaUnknownColumn,
+        Rule::SchemaInsertMissingNotNull,
     ];
 
     /// The stable identifier, e.g. `scope/missing-predicate`.
@@ -76,6 +85,9 @@ impl Rule {
             Rule::CorrectnessNullComparison => "correctness/null-comparison",
             Rule::CorrectnessNotInSubquery => "correctness/not-in-subquery",
             Rule::CorrectnessLimitWithoutOrder => "correctness/limit-without-order",
+            Rule::SchemaUnknownTable => "schema/unknown-table",
+            Rule::SchemaUnknownColumn => "schema/unknown-column",
+            Rule::SchemaInsertMissingNotNull => "schema/insert-missing-not-null",
         }
     }
 
