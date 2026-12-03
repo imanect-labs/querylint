@@ -17,7 +17,7 @@ src/search.rs:31: warning[performance/leading-wildcard-like]: a LIKE pattern on 
 src/report.rs:55: error[injection/format-sql]: SQL is built by interpolating values with `format!`; pass values as bind parameters (…)
 ```
 
-> **Status: 0.2.** The rules were built for, and are tested against, a production codebase with
+> **Status: 0.3.** The rules were built for, and are tested against, a production codebase with
 > about 170 migrations and 1,100 queries. Configuration and output may still change. Rule IDs are stable.
 
 ## What it catches
@@ -31,7 +31,12 @@ Rules are grouped into **packs**. Every pack is on by default, and each can be t
 | [`safety`](#safety-destructive-statements) | Destructive statements in application code | `DELETE FROM sessions` |
 | [`correctness`](#correctness-silently-wrong-results) | Queries that run but silently return wrong results | `WHERE deleted_at = NULL` |
 | [`performance`](#performance-predicates-that-cannot-use-an-index) | Predicates that cannot use an index | `WHERE lower(email) = $1` |
-| [`injection`](#injection-sql-built-at-runtime) | SQL built by formatting values into a string | `query(&format!("… WHERE name = '{name}'"))` |
+| [`injection`](#injection-sql-built-at-runtime) | SQL built by formatting values into a string, LIKE patterns that do not escape `%` | `query(&format!("… WHERE name = '{name}'"))` |
+| [`privilege`](#privilege-widening-what-the-database-allows) | Statements that widen what the database lets a session do | `GRANT ALL ON users TO app` |
+| [`fetch`](#fetch-reading-more-than-needed) | Reading more rows or columns than needed, and one query per loop iteration | `SELECT * FROM users` |
+| [`design`](#design-table-design-in-migrations) | Table designs in migrations that are hard to fix later | `price double precision` |
+| [`ops`](#ops-locks) | Lock patterns that stall or deadlock | `… LIMIT 1 FOR UPDATE` |
+| [`filter`, `column`, `boundary`](#project-policy-filter-column-boundary) | Your own conventions: required conditions, sensitive and immutable columns, module boundaries | `SELECT password_hash FROM users` |
 
 Every rule has a stable ID, `<pack>/<name>`. You can set the severity of each rule or pack, and you
 can exempt a single query with an allow comment that must give a reason (see [Usage](#usage)).
@@ -44,7 +49,7 @@ can exempt a single query with an allow comment that must give a reason (see [Us
 | SQLFluff, sqruff | How SQL is written (style, formatting) |
 | squawk | Whether migrations are safe to run (locks, rewrites) |
 | sqlx compile-time checks | Whether queries type-check, against a live database |
-| **querylint** | What queries **mean** (authorization scope, schema, accidents, silent wrong results, index use, injection), offline, from application code |
+| **querylint** | What queries **mean** (authorization scope, schema, accidents, silent wrong results, index use, injection, privileges, your own conventions), offline, from application code and migrations |
 
 ## Rules
 
@@ -74,6 +79,7 @@ has the column. The pack does nothing until you configure a scope.
 | `scope/column-write` | Rewriting a scope column (UPDATE SET, ON CONFLICT DO UPDATE SET) | error |
 | `scope/conflict-target` | ON CONFLICT DO UPDATE whose conflict target lacks the scope column (it can overwrite another scope's row) | error |
 | `scope/truncate` | TRUNCATE of a scoped table | error |
+| `scope/write-without-version` | An UPDATE of a table with an optimistic-lock column (`policy.version_columns`) whose WHERE does not compare it | error |
 | `scope/unsupported` | A scoped table referenced where querylint cannot analyze it (MERGE, LOCK, NATURAL JOIN, column aliases on a base table, PL/pgSQL bodies). The rule fails closed. | error |
 
 | SQL | Result |
@@ -133,6 +139,11 @@ when no schema was learned.
 | `correctness/null-comparison` | `x = NULL`, `x <> NULL`, `x NOT IN (..., NULL)`: never true | error |
 | `correctness/not-in-subquery` | `NOT IN (SELECT col ...)` unless `col` is known to be `NOT NULL` (from the schema, or from an `IS NOT NULL` condition). One NULL makes it return no rows. | warn |
 | `correctness/limit-without-order` | A top-level `LIMIT` / `OFFSET` without `ORDER BY`. `LIMIT 1` alone and `FOR UPDATE` queues are excepted. | warn |
+| `correctness/bind-count` | The number of `.bind()` calls chained onto a sqlx call differs from the highest `$n` in its SQL | error |
+| `correctness/cartesian-join` | Comma-separated FROM tables that no WHERE condition links (a cartesian product). CTEs, functions, subqueries and `CROSS JOIN` are not judged. | error |
+| `correctness/between-timestamp` | `BETWEEN` on a timestamp column: both ends are inclusive, so a row on the boundary falls in two ranges | error |
+| `correctness/distinct-hides-join` | `SELECT DISTINCT` over a join of tables, which often hides a join that multiplies rows | warn |
+| `correctness/order-by-random` | `ORDER BY random()`, which sorts every row | warn |
 
 ### `performance`: predicates that cannot use an index
 
@@ -145,6 +156,8 @@ these rules only warn by default.
 | `performance/leading-wildcard-like` | `LIKE '%…'` / `ILIKE '_…'`, unless a `pg_trgm` GIN/GiST index covers the column | warn |
 | `performance/function-on-indexed-column` | `lower(col) = …` or a cast to a date or time type (`col::date = …`) where `col` has an index but no index on that expression exists | warn |
 | `performance/unindexed-filter` | A table filtered only on columns that no index starts with. A partial index whose predicate reads a filter column counts as usable, and so do join columns. | warn |
+| `performance/deep-offset` | `OFFSET $1` or an `OFFSET` above 1000: every skipped row is read. Paginate by key. | warn |
+| `performance/or-across-columns` | `a = $1 OR b = $2` over columns of one table that do not all lead an index, when no other condition narrows the table through an index | warn |
 
 ### `injection`: SQL built at runtime
 
@@ -152,10 +165,66 @@ these rules only warn by default.
 |---|---|---|
 | `injection/format-sql` | SQL built with a `format!` that interpolates values, directly or through a `let` binding. Pass values as bind parameters. | error |
 | `injection/dynamic-sql` | SQL built at runtime in another way (a variable, a function result), which cannot be checked | warn |
+| `injection/like-wildcard` | A LIKE pattern that concatenates a bare parameter with `%` / `_` (`'%' \|\| $1 \|\| '%'`), or a `%` pattern built with `format!` and bound to `LIKE $n`. `%` and `_` in the value act as wildcards. An `ESCAPE` clause counts as escaped. | error |
 
 A `format!` whose placeholders are all literals or `const`s, such as
 `format!("SELECT {COLUMNS} FROM users WHERE id = $1")`, is not reported, and neither is an immutable
 `let` holding one. It is turned back into SQL and checked by the other packs like any literal query.
+
+### `privilege`: widening what the database allows
+
+Checked in application SQL and in migrations.
+
+| Rule | What it reports | Default |
+|---|---|---|
+| `privilege/grant-all` | `GRANT ALL` (also in `ALTER DEFAULT PRIVILEGES`), or a role given `SUPERUSER` / `CREATEROLE` | error |
+| `privilege/rls-bypass` | `SET row_security = off`, `ALTER TABLE ... DISABLE` / `NO FORCE ROW LEVEL SECURITY`, `BYPASSRLS`, a policy whose condition is `true` | error |
+| `privilege/role-switch` | `SET ROLE`, `SET SESSION AUTHORIZATION`, `set_config('role', ...)` | error |
+| `privilege/security-definer` | A `SECURITY DEFINER` function that does not pin `search_path` | error |
+| `privilege/tenant-context-forge` | A write to a session setting that row-level security trusts (`policy.tenant_context`), outside the files allowed to | error |
+
+### `fetch`: reading more than needed
+
+| Rule | What it reports | Default |
+|---|---|---|
+| `fetch/select-star` | `SELECT *` / `t.*` over a table in the statement's result, or `RETURNING *`: columns added later, secrets included, are returned without anyone noticing | error |
+| `fetch/unbounded` | A table listed in `policy.large_tables` read with neither WHERE nor LIMIT (aggregates excepted) | warn |
+| `fetch/filter-in-app` | Rows fetched with `fetch_all` and then filtered in Rust (`.into_iter().filter(..)`, `.retain(..)`) | warn |
+| `fetch/n-plus-one` | A sqlx call inside a `for` / `while` / `loop` body | warn |
+| `fetch/count-for-existence` | `count(*)` only compared with 0, in SQL (`SELECT count(*) > 0`) or in Rust; `EXISTS` stops at the first row | warn |
+
+### `design`: table design in migrations
+
+Migrations are linted statement by statement (and by the `privilege` pack). What depends on later
+migrations is judged on the final schema and reported where the table or key was declared.
+
+| Rule | What it reports | Default |
+|---|---|---|
+| `design/table-without-scope` | A table without a column of a scope listed in `policy.tables_require_scope` (exclude tables with the scope's `exclude_tables`) | error |
+| `design/rls-missing` | A table of a scope listed in `policy.scopes_require_rls` that does not enable row-level security, or has no policy | error |
+| `design/fk-without-index` | A foreign key whose columns no index starts with (deletes on the referenced table scan this one) | warn |
+| `design/money-as-float` | A money-like column (`price`, `amount`, `*_usd`, ...; `policy.money_columns`) of type `real` / `double precision` | error |
+| `design/timestamp-without-tz` | A column of type `timestamp` (without time zone) | warn |
+
+### `ops`: locks
+
+| Rule | What it reports | Default |
+|---|---|---|
+| `ops/for-update-queue` | A queue-style `FOR UPDATE ... LIMIT` without `SKIP LOCKED` / `NOWAIT`: every worker waits for the same row | warn |
+| `ops/lock-order` | Two functions that lock the same pair of tables (UPDATE, DELETE, `FOR UPDATE`) in opposite orders | warn |
+
+### Project policy: `filter`, `column`, `boundary`
+
+These rules check your own conventions, set in `[policy]` (see [Usage](#usage)). Each is inactive until
+its setting is given.
+
+| Rule | What it reports | Default |
+|---|---|---|
+| `filter/required-predicate` | A SELECT or UPDATE of a table with a required filter's column whose top-level `AND` conditions lack the filter's condition (for example soft delete: `deleted_at IS NULL`) | error |
+| `column/sensitive-read` | A sensitive column (`policy.sensitive_columns`) in a select list or RETURNING, `*` included, outside the files allowed to read it | error |
+| `column/immutable-write` | An immutable column (`policy.immutable_columns`) in UPDATE SET or ON CONFLICT DO UPDATE SET | error |
+| `boundary/table-owner` | A table referenced outside the files that own it (`policy.table_owners`) | error |
+| `boundary/executor` | SQL on a table of a scope run on an executor forbidden for it (`policy.executor`, e.g. a bare pool instead of a tenant transaction) | error |
 
 ## Usage
 
@@ -191,7 +260,37 @@ anchor_functions = ["current_tenant"]
 
 [scope.exclude_tables]
 tenants = "the tenant registry itself"
+
+# Optional: your conventions. Each setting turns on the rules that need it.
+[policy]
+large_tables = ["audit_log", "events_*"]            # fetch/unbounded
+immutable_columns = ["id", "created_at", "*.tenant_id"]
+version_columns = ["version"]                      # scope/write-without-version
+tables_require_scope = ["tenant"]                  # design/table-without-scope
+scopes_require_rls = ["tenant"]                    # design/rls-missing
+
+[policy.sensitive_columns]                          # "table.column" = files allowed to read it
+"users.password_hash" = ["src/auth/**"]
+
+[policy.table_owners]                               # table pattern = files allowed to query it
+"billing_*" = ["src/billing/**"]
+
+[policy.tenant_context]                             # settings RLS trusts, and who may set them
+settings = ["app.tenant_id"]
+allowed = ["src/db/tenant.rs"]
+
+[[policy.required_filter]]
+name = "soft-delete"
+column = "deleted_at"                              # tables with this column ...
+condition = "deleted_at IS NULL"                   # ... must be read with this condition
+
+[[policy.executor]]
+scope = "tenant"                                   # tenant tables ...
+forbidden = ["pool"]                               # ... never run on `&self.pool` / `&pool`
 ```
+
+Table and column patterns use `*`. Path patterns are relative to the repository root and use `*`,
+`**` and `?`.
 
 - **Schema** comes from your migrations:
   - tables: `CREATE TABLE`, `PARTITION OF`, `LIKE`, renames and `DROP TABLE`.
@@ -204,7 +303,8 @@ tenants = "the tenant registry itself"
     literals, a `format!` of literals and `const`s, or a `const` (resolved lexically, like Rust).
     `#[cfg(test)]`, `#[test]` and test files are skipped.
   - `.sql` files, such as sqlc query files. Every statement is checked; statements are split with
-    PostgreSQL's own scanner. Files under `migrations` are schema, not queries, and are not linted.
+    PostgreSQL's own scanner. Files under `migrations` are schema: only the `privilege` and
+    `design` packs check them.
     Use `$1`-style placeholders. A file PostgreSQL cannot split is reported as
     `syntax/parse-error`.
 - **Exceptions** are explicit, and a reason is required:
@@ -226,6 +326,9 @@ tenants = "the tenant registry itself"
 
 - SQL built with `QueryBuilder`, and SQL inside other macro invocations, is not visible.
   `--list-dynamic` lists the call sites, and `injection/dynamic-sql` reports them.
+- Rules on Rust calls (`correctness/bind-count`, `fetch/*`, `boundary/executor`, `ops/lock-order`)
+  follow a query written as one chain (`sqlx::query(..).bind(..).fetch_all(..)`) and a result bound
+  with `let` in the same block. A query stored in a variable and bound elsewhere is not judged.
 - Tables that migrations do not create (extension tables, temporary tables created by the
   application) are reported by `schema/unknown-table`. Turn the rule off, or allow those queries.
 - Propagation through foreign keys is intentionally not accepted. Write

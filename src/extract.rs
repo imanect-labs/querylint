@@ -67,12 +67,10 @@ pub struct Extracted {
 /// Extracts SQL from source.
 pub fn extract(src: &str) -> Result<Extracted, String> {
     let file = syn::parse_file(src).map_err(|e| e.to_string())?;
-    let mut pre = Prepass::default();
-    pre.visit_file(&file);
     let mut v = Calls {
         scopes: Vec::new(),
         lets: Vec::new(),
-        imported: pre.imported,
+        imported: imported_sinks(&file),
         out: Extracted::default(),
     };
     v.visit_file(&file);
@@ -81,7 +79,7 @@ pub fn extract(src: &str) -> Result<Extracted, String> {
     Ok(v.out)
 }
 
-fn is_test_attr(attrs: &[Attribute]) -> bool {
+pub(crate) fn is_test_attr(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| {
         if a.path().is_ident("test") {
             return true;
@@ -91,6 +89,24 @@ fn is_test_attr(attrs: &[Attribute]) -> bool {
                 .require_list()
                 .is_ok_and(|l| l.tokens.to_string().trim() == "test")
     })
+}
+
+/// Names imported with `use sqlx::{query, ...}` (aliases included).
+pub(crate) fn imported_sinks(file: &syn::File) -> HashSet<String> {
+    let mut pre = Prepass::default();
+    pre.visit_file(file);
+    pre.imported
+}
+
+/// Whether a called path is an sqlx function taking SQL.
+pub(crate) fn is_sink_path(path: &syn::Path, imported: &HashSet<String>) -> bool {
+    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    match segs.as_slice() {
+        // Aliases like `use sqlx::query as q` are picked up here too (`imported` holds the names after import).
+        [only] => imported.contains(only),
+        [.., last] => SINKS.contains(&last.as_str()) && segs.iter().any(|s| s == "sqlx"),
+        [] => false,
+    }
 }
 
 /// First pass: collects names imported with `use sqlx::...`.
@@ -426,13 +442,7 @@ impl Calls {
     }
 
     fn is_sink(&self, path: &syn::Path) -> bool {
-        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
-        match segs.as_slice() {
-            // Aliases like `use sqlx::query as q` are picked up here too (`imported` holds the names after import).
-            [only] => self.imported.contains(only),
-            [.., last] => SINKS.contains(&last.as_str()) && segs.iter().any(|s| s == "sqlx"),
-            [] => false,
-        }
+        is_sink_path(path, &self.imported)
     }
 }
 

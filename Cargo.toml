@@ -1,8 +1,8 @@
 [package]
 name = "querylint"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "A semantic linter for PostgreSQL queries embedded in application code: authorization scope, schema mismatches, destructive statements, wrong results, index use and SQL injection"
+description = "A semantic linter for PostgreSQL queries and migrations: authorization scope, privileges, schema mismatches, destructive statements, wrong results, index use, SQL injection and your own conventions"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/imanect-labs/querylint"
 readme = "README.md"

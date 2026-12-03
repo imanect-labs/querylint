@@ -19,6 +19,9 @@ const LIKE_INCLUDING_INDEXES: i64 = 1 << 6;
 /// `TRIGGER_TYPE_BEFORE` / `TRIGGER_TYPE_INSERT`.
 const TRIGGER_BEFORE: i64 = 1 << 1;
 const TRIGGER_INSERT: i64 = 1 << 2;
+const AT_ALTER_COLUMN_TYPE: i64 = 26;
+const AT_ENABLE_ROW_SECURITY: i64 = 56;
+const AT_DISABLE_ROW_SECURITY: i64 = 57;
 
 impl Schema {
     /// Applies DDL (one file). Unparsable statements are pushed to `warnings` and skipped.
@@ -83,6 +86,11 @@ impl Schema {
             }
             "IndexStmt" => self.create_index(body),
             "CreateTrigStmt" => self.create_trigger(body),
+            "CreatePolicyStmt" => {
+                if let Some(t) = field(body, "table").map(relname) {
+                    self.table_mut(&t).policies += 1;
+                }
+            }
             "AlterTableStmt" => self.alter(body),
             "RenameStmt" => self.rename(body),
             "DropStmt" => self.drop(body),
@@ -183,6 +191,7 @@ impl Schema {
         entry.not_null.extend(t.not_null);
         entry.defaults.extend(t.defaults);
         entry.indexes.extend(t.indexes);
+        entry.types.extend(t.types);
     }
 
     fn create_index(&mut self, body: &Value) {
@@ -279,6 +288,7 @@ impl Schema {
                     t.columns.retain(|c| *c != col);
                     t.not_null.remove(&col);
                     t.defaults.remove(&col);
+                    t.types.remove(&col);
                     t.indexes.retain(|i| !index_uses(i, &col));
                 }
                 ast::AT_SET_NOT_NULL => {
@@ -296,6 +306,16 @@ impl Schema {
                         t.defaults.remove(&col);
                     }
                 }
+                AT_ALTER_COLUMN_TYPE => {
+                    if let Some(ty) = field(cmd, "def")
+                        .and_then(|d| node_of(d, "ColumnDef"))
+                        .and_then(crate::analyze::design::type_of)
+                    {
+                        self.table_mut(&name).types.insert(col, ty);
+                    }
+                }
+                AT_ENABLE_ROW_SECURITY => self.table_mut(&name).rls = true,
+                AT_DISABLE_ROW_SECURITY => self.table_mut(&name).rls = false,
                 // ALTER COLUMN ... ADD GENERATED ... AS IDENTITY
                 AT_ADD_IDENTITY => {
                     let t = self.table_mut(&name);
@@ -359,6 +379,9 @@ impl Schema {
                         set.insert(new.clone());
                     }
                 }
+                if let Some(ty) = t.types.remove(&old) {
+                    t.types.insert(new.clone(), ty);
+                }
                 for i in &mut t.indexes {
                     for k in &mut i.keys {
                         match k {
@@ -393,10 +416,15 @@ fn copy_columns(t: &mut Table, from: &Table) {
     }
     t.not_null.extend(from.not_null.iter().cloned());
     t.defaults.extend(from.defaults.iter().cloned());
+    t.types
+        .extend(from.types.iter().map(|(k, v)| (k.clone(), v.clone())));
 }
 
 /// Applies a column definition's NOT NULL, default and column constraints.
 fn apply_column(t: &mut Table, col: &str, def: &Value) {
+    if let Some(ty) = crate::analyze::design::type_of(def) {
+        t.types.insert(col.to_string(), ty);
+    }
     let serial = field(def, "type_name")
         .and_then(|ty| list(ty, "names").last())
         .and_then(sval)

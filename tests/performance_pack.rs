@@ -27,7 +27,14 @@ fn schema() -> Schema {
 fn findings(sql: &str) -> Vec<(Rule, Msg)> {
     check(sql, &schema(), &[])
         .into_iter()
-        .filter(|f| f.rule.pack() == "performance")
+        // The rules of 0.3 (deep-offset, or-across-columns) have their own tests.
+        .filter(|f| {
+            f.rule.pack() == "performance"
+                && !matches!(
+                    f.rule,
+                    Rule::PerformanceDeepOffset | Rule::PerformanceOrAcrossColumns
+                )
+        })
         .map(|f| (f.rule, f.msg))
         .collect()
 }
