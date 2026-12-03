@@ -170,6 +170,10 @@ tenants = "the tenant registry itself"
   parameters of query generators (sqlc's `sqlc.arg(x)` / `@x`) are not recognized as bound values
   yet.
 
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)
