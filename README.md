@@ -8,9 +8,9 @@ querylint reads the SQL your application sends to PostgreSQL, parses it with **t
 parser** ([libpg_query](https://github.com/pganalyze/libpg_query)), learns your schema from your
 **migrations**, and checks what the query *means* — without connecting to a database.
 
-> **Status: pre-release (0.1 in progress).** The first rule pack (tenant / authorization scope) was
-> built for, and tested against, a production multi-tenant codebase (about 950 queries).
-> Configuration and output may still change before 0.1.
+> **Status: 0.1 — early release.** The rules were built for, and tested against, a production
+> multi-tenant codebase (about 950 queries). Expect configuration and output to evolve; rule IDs are
+> stable.
 
 ## Why
 
@@ -108,7 +108,9 @@ Queries that run but silently return wrong results.
 ## Usage
 
 ```bash
-cargo install --git https://github.com/imanect-labs/querylint
+cargo install querylint --locked
+# or the latest development version:
+# cargo install --git https://github.com/imanect-labs/querylint --locked
 querylint --config querylint.toml
 #   --lang en|ja       output language (default: `lang` in the config, then LC_ALL / LANG, then English)
 #   --all              report every finding, ignoring the baseline (exit 0)

@@ -6,7 +6,7 @@ All notable changes to querylint are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-03
 
 First public release.
 
@@ -24,3 +24,6 @@ First public release.
 - Per-rule and per-pack severities (`off` / `warn` / `error`), allow comments with a required
   reason (`querylint: allow(<rule>) <reason>`), and a ratchet baseline.
 - English (default) and Japanese output.
+
+[Unreleased]: https://github.com/imanect-labs/querylint/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/imanect-labs/querylint/releases/tag/v0.1.0
