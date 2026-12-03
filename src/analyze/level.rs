@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn conjuncts_flattens_only_and() {
-        assert!(conjuncts(None).is_empty());
+        assert_eq!(conjuncts(None).len(), 0);
         let tree = |sql: &str| {
             let r = pg_query::parse(sql).unwrap();
             serde_json::to_value(&r.protobuf).unwrap()

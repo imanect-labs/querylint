@@ -189,9 +189,18 @@ fn any_scope_column_suffices() {
     let mut s = Schema::default();
     s.add_table("rec", ["tenant_id", "tenant_int", "id"]);
     let sc = [scope("tenant", &["tenant_id", "tenant_int"])];
-    assert!(check("SELECT id FROM rec WHERE tenant_int = $1", &s, &sc).is_empty());
-    assert!(check("SELECT id FROM rec WHERE tenant_id = $1", &s, &sc).is_empty());
-    assert!(check("INSERT INTO rec (tenant_int, id) VALUES ($1, $2)", &s, &sc).is_empty());
+    assert_eq!(
+        check("SELECT id FROM rec WHERE tenant_int = $1", &s, &sc),
+        [] as [querylint::Finding; 0]
+    );
+    assert_eq!(
+        check("SELECT id FROM rec WHERE tenant_id = $1", &s, &sc),
+        [] as [querylint::Finding; 0]
+    );
+    assert_eq!(
+        check("INSERT INTO rec (tenant_int, id) VALUES ($1, $2)", &s, &sc),
+        [] as [querylint::Finding; 0]
+    );
     let f = check(
         "INSERT INTO rec (tenant_id, tenant_int, id) VALUES ($1, 3, $2)",
         &s,
@@ -445,12 +454,11 @@ fn second_scope_column_is_not_implied() {
         assert!(f.iter().any(|x| x.table == "secrets"), "secrets を指摘すべき: {sql}\n{f:?}");
     }
     // 同じ列で伝播させれば通る。
-    assert!(check(
+    assert_eq!(check(
         "SELECT * FROM dt d WHERE d.tenant_id = $1 AND EXISTS (SELECT 1 FROM secrets s WHERE s.tenant_id = d.tenant_id)",
         &s,
         &sc
-    )
-    .is_empty());
+    ), [] as [querylint::Finding; 0]);
 }
 
 #[test]
