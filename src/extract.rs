@@ -5,9 +5,12 @@
 //!
 //! - A string literal (`"..."`, `r#"..."#`)
 //! - `concat!` of string literals only
+//! - `format!` of a single string literal without placeholders
 //! - A name referring to `const X: &str = <one of the above>` in the same file
 //!
 //! Anything else (`&format!(...)`, variables, `QueryBuilder`) is returned as **dynamic**, with only its location (it cannot be checked statically).
+//! A dynamic call is marked **formatted** when its SQL is a `format!` with placeholders, directly or through a
+//! `let` binding in an enclosing block (`let sql = format!(...); sqlx::query(&sql)`).
 //! Code inside `#[cfg(test)]` and `#[test]` functions is skipped. Calls inside macro arguments (`tokio::join!(...)`, etc.)
 //! are not visible because syn cannot parse them as expressions.
 
@@ -40,12 +43,23 @@ pub struct SqlSite {
     pub sql: String,
 }
 
+/// A call whose SQL is built at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DynamicSite {
+    /// Line of the call, 1-based.
+    pub line: usize,
+    /// Last line of the SQL argument (the argument spans `line..=end_line`).
+    pub end_line: usize,
+    /// Whether the SQL is a `format!` with placeholders (values interpolated into the text).
+    pub formatted: bool,
+}
+
 /// Result for one file.
 #[derive(Debug, Default, Clone)]
 pub struct Extracted {
     pub sites: Vec<SqlSite>,
-    /// Lines of calls that pass dynamically built SQL.
-    pub dynamic: Vec<usize>,
+    /// Calls that pass dynamically built SQL.
+    pub dynamic: Vec<DynamicSite>,
 }
 
 /// Extracts SQL from source.
@@ -55,6 +69,7 @@ pub fn extract(src: &str) -> Result<Extracted, String> {
     pre.visit_file(&file);
     let mut v = Calls {
         scopes: Vec::new(),
+        lets: Vec::new(),
         imported: pre.imported,
         out: Extracted::default(),
     };
@@ -131,6 +146,7 @@ fn literal_sql(e: &Expr, scopes: &[Consts]) -> Option<(String, usize)> {
         Expr::Reference(r) => literal_sql(&r.expr, scopes),
         Expr::Paren(p) => literal_sql(&p.expr, scopes),
         Expr::Group(g) => literal_sql(&g.expr, scopes),
+        Expr::Macro(m) if m.mac.path.is_ident("format") => format_sql(m, scopes),
         Expr::Macro(m) if m.mac.path.is_ident("concat") => {
             let parts = m
                 .mac
@@ -157,15 +173,157 @@ fn literal_sql(e: &Expr, scopes: &[Consts]) -> Option<(String, usize)> {
     }
 }
 
+/// `format!` whose every placeholder is a recoverable literal or `const` (`{}`, `{0}`, `{NAME}`,
+/// `{name}` with `name = <literal>`; no format specs): the SQL with the values substituted.
+fn format_sql(m: &syn::ExprMacro, scopes: &[Consts]) -> Option<(String, usize)> {
+    let parts = m
+        .mac
+        .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+        .ok()?;
+    let mut iter = parts.iter();
+    let Some(Expr::Lit(l)) = iter.next() else {
+        return None;
+    };
+    let Lit::Str(s) = &l.lit else {
+        return None;
+    };
+    let (mut positional, mut named) = (Vec::new(), HashMap::new());
+    for a in iter {
+        match a {
+            Expr::Assign(asg) => {
+                let Expr::Path(p) = &*asg.left else {
+                    return None;
+                };
+                named.insert(p.path.get_ident()?.to_string(), &*asg.right);
+            }
+            e => positional.push(e),
+        }
+    }
+    let fmt = s.value();
+    let mut out = String::new();
+    let mut next = 0;
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                out.push('{');
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                out.push('}');
+            }
+            '{' => {
+                let spec: String = chars.by_ref().take_while(|&c| c != '}').collect();
+                let value = if spec.is_empty() {
+                    next += 1;
+                    literal_sql(positional.get(next - 1)?, scopes)?
+                } else if let Ok(i) = spec.parse::<usize>() {
+                    literal_sql(positional.get(i)?, scopes)?
+                } else if let Some(e) = named.get(spec.as_str()) {
+                    literal_sql(e, scopes)?
+                } else if spec.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    // An implicitly captured name: only a visible `const`.
+                    scopes
+                        .iter()
+                        .rev()
+                        .find_map(|c| c.get(&spec))
+                        .cloned()
+                        .flatten()?
+                } else {
+                    return None; // `{:?}`, `{x:>5}`, ...
+                };
+                out.push_str(&value.0);
+            }
+            c => out.push(c),
+        }
+    }
+    Some((out, s.span().start().line))
+}
+
+/// Whether a format string has a placeholder (`{}`, `{x}`; not `{{`).
+fn has_placeholder(s: &str) -> bool {
+    s.replace("{{", "").contains('{')
+}
+
+/// Whether the expression is a `format!` with placeholders.
+fn is_interpolating_format(e: &Expr) -> bool {
+    let Expr::Macro(m) = e else {
+        return false;
+    };
+    if !m.mac.path.is_ident("format") {
+        return false;
+    }
+    let Ok(parts) = m
+        .mac
+        .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+    else {
+        return false;
+    };
+    match parts.first() {
+        Some(Expr::Lit(l)) => match &l.lit {
+            Lit::Str(s) => parts.len() > 1 || has_placeholder(&s.value()),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// `let x = format!(...)` bindings of a block: name → whether the format interpolates.
+fn lets_of(stmts: &[syn::Stmt]) -> HashMap<String, bool> {
+    let mut out = HashMap::new();
+    for st in stmts {
+        let syn::Stmt::Local(l) = st else {
+            continue;
+        };
+        let pat = match &l.pat {
+            syn::Pat::Type(t) => &*t.pat,
+            p => p,
+        };
+        let syn::Pat::Ident(id) = pat else {
+            continue;
+        };
+        let formatted = l
+            .init
+            .as_ref()
+            .is_some_and(|i| is_interpolating_format(&i.expr));
+        out.insert(id.ident.to_string(), formatted);
+    }
+    out
+}
+
 /// Second pass: collects sqlx calls.
 struct Calls {
     /// Visible `const`s (stacked in file → module → block order).
     scopes: Vec<Consts>,
+    /// `let` bindings of the enclosing blocks (innermost last).
+    lets: Vec<HashMap<String, bool>>,
     imported: HashSet<String>,
     out: Extracted,
 }
 
 impl Calls {
+    /// Whether a dynamic SQL argument is (or names a local bound to) an interpolating `format!`.
+    fn formatted(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Reference(r) => self.formatted(&r.expr),
+            Expr::Paren(p) => self.formatted(&p.expr),
+            Expr::Group(g) => self.formatted(&g.expr),
+            Expr::Unary(u) => self.formatted(&u.expr),
+            Expr::MethodCall(m) => {
+                matches!(
+                    m.method.to_string().as_str(),
+                    "as_str" | "as_ref" | "to_string" | "to_owned" | "clone" | "into"
+                ) && self.formatted(&m.receiver)
+            }
+            Expr::Path(p) => p.path.get_ident().is_some_and(|id| {
+                let id = id.to_string();
+                self.lets.iter().rev().find_map(|l| l.get(&id)).copied() == Some(true)
+            }),
+            e => is_interpolating_format(e),
+        }
+    }
+
     fn is_sink(&self, path: &syn::Path) -> bool {
         let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
         match segs.as_slice() {
@@ -200,7 +358,9 @@ impl<'ast> Visit<'ast> for Calls {
                 syn::Stmt::Item(it) => Some(it),
                 _ => None,
             })));
+        self.lets.push(lets_of(&b.stmts));
         syn::visit::visit_block(self, b);
+        self.lets.pop();
         self.scopes.pop();
     }
 
@@ -229,7 +389,11 @@ impl<'ast> Visit<'ast> for Calls {
                         via_const,
                         sql,
                     }),
-                    None => self.out.dynamic.push(call_line),
+                    None => self.out.dynamic.push(DynamicSite {
+                        line: call_line,
+                        end_line: arg.map_or(call_line, |a| a.span().end().line),
+                        formatted: arg.is_some_and(|a| self.formatted(a)),
+                    }),
                 }
             }
         }
@@ -408,7 +572,60 @@ fn h() { sqlx::query("SELECT 1 FROM test_fn"); }
         );
         assert_eq!(x.sites[0].call_line, 5);
         assert_eq!(x.sites[2].sql_line, 3);
-        assert_eq!(x.dynamic, vec![10]);
+        assert_eq!(
+            x.dynamic,
+            vec![DynamicSite {
+                line: 10,
+                end_line: 10,
+                formatted: true
+            }]
+        );
+    }
+
+    #[test]
+    fn format_of_consts_is_recovered() {
+        let src = r#"
+const COLS: &str = "id, name";
+fn f(t: &str) {
+    sqlx::query(&format!("SELECT {COLS} FROM a WHERE x = $1"));
+    sqlx::query(&format!("SELECT {} FROM {}", COLS, "b"));
+    sqlx::query(&format!("SELECT {c} FROM c", c = COLS));
+    sqlx::query(&format!("SELECT {COLS} FROM {t}"));
+    sqlx::query(&format!("SELECT {COLS:?} FROM d"));
+}
+"#;
+        let x = extract(src).unwrap();
+        let sqls: Vec<&str> = x.sites.iter().map(|s| s.sql.as_str()).collect();
+        assert_eq!(
+            sqls,
+            vec![
+                "SELECT id, name FROM a WHERE x = $1",
+                "SELECT id, name FROM b",
+                "SELECT id, name FROM c"
+            ]
+        );
+        let got: Vec<(usize, bool)> = x.dynamic.iter().map(|d| (d.line, d.formatted)).collect();
+        assert_eq!(got, vec![(7, true), (8, true)]);
+    }
+
+    #[test]
+    fn format_without_placeholders_is_literal_and_interpolation_is_marked() {
+        let src = r#"
+fn f(t: &str, ids: &str, q: String) {
+    sqlx::query(&format!("SELECT 1 FROM a WHERE x = '{{}}'"));
+    sqlx::query(&format!("SELECT 1 FROM {}", t));
+    let sql = format!("SELECT 1 FROM b WHERE id IN ({ids})");
+    sqlx::query(sql.as_str());
+    let other: String = build();
+    sqlx::query(&other);
+    sqlx::query(&q);
+}
+"#;
+        let x = extract(src).unwrap();
+        let sqls: Vec<&str> = x.sites.iter().map(|s| s.sql.as_str()).collect();
+        assert_eq!(sqls, vec!["SELECT 1 FROM a WHERE x = '{}'"]);
+        let got: Vec<(usize, bool)> = x.dynamic.iter().map(|d| (d.line, d.formatted)).collect();
+        assert_eq!(got, vec![(4, true), (6, true), (8, false), (9, false)]);
     }
 
     #[test]
@@ -454,7 +671,10 @@ fn f() {
 "#;
         let x = extract(src).unwrap();
         assert!(x.sites.is_empty(), "{:?}", x.sites);
-        assert_eq!(x.dynamic, vec![5]);
+        assert_eq!(
+            x.dynamic.iter().map(|d| d.line).collect::<Vec<_>>(),
+            vec![5]
+        );
     }
 
     #[test]

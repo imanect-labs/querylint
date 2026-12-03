@@ -107,6 +107,10 @@ pub enum Msg {
     },
     /// A table filtered only on columns that lead no index.
     UnindexedFilter { table: String, columns: Vec<String> },
+    /// SQL built by interpolating values with `format!`.
+    FormatSql,
+    /// SQL built at runtime that cannot be checked.
+    DynamicSql,
 }
 
 fn either(cols: &[String]) -> String {
@@ -330,6 +334,10 @@ impl Msg {
                 "`{table}` を {} で絞っているが、これらで始まる索引が無いため全件走査になる",
                 either(columns).replace(" / ", "・")
             ),
+            (Msg::FormatSql, En) => "SQL is built by interpolating values with `format!`; pass values as bind parameters ($1, ...). If only trusted identifiers are interpolated, allow this call with the reason".into(),
+            (Msg::FormatSql, Ja) => "`format!` で値を埋め込んで SQL を組み立てている。値はバインド引数（$1, ...）で渡す。信頼できる識別子だけを埋め込んでいるなら、理由を書いて allow する".into(),
+            (Msg::DynamicSql, En) => "SQL built at runtime cannot be checked; use a literal or a `const`, or allow this call with the reason".into(),
+            (Msg::DynamicSql, Ja) => "実行時に組み立てた SQL は検査できない。リテラルか `const` にするか、理由を書いて allow する".into(),
             (Msg::UnknownTable { table }, En) => {
                 format!("table `{table}` is not created by any migration")
             }
@@ -626,6 +634,8 @@ mod tests {
                 table: t(),
                 columns: c(),
             },
+            Msg::FormatSql,
+            Msg::DynamicSql,
         ]
     }
 
