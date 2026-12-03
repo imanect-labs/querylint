@@ -332,8 +332,16 @@ mod tests {
         r
     }
 
+    /// These tests specify the scope pack and allow comments; the other packs are turned off so
+    /// that `DELETE FROM t` fixtures are not also reported by `safety/*`.
+    fn only_scope(mut m: BTreeMap<String, Severity>) -> Severities {
+        m.entry("safety".into()).or_insert(Severity::Off);
+        m.entry("correctness".into()).or_insert(Severity::Off);
+        Severities::new(m).unwrap()
+    }
+
     fn default_scan(path: &str, src: &str) -> Report {
-        scan(path, src, &Severities::default())
+        scan(path, src, &only_scope(BTreeMap::new()))
     }
 
     #[test]
@@ -412,11 +420,11 @@ mod tests {
         assert!(r.violations.iter().all(|v| v.severity == Severity::Error));
         let mut m = BTreeMap::new();
         m.insert("scope/missing-predicate".to_string(), Severity::Warn);
-        let r = scan("a.rs", src, &Severities::new(m).unwrap());
+        let r = scan("a.rs", src, &only_scope(m));
         assert!(r.violations.iter().all(|v| v.severity == Severity::Warn));
         let mut m = BTreeMap::new();
         m.insert("scope".to_string(), Severity::Off);
-        let r = scan("a.rs", src, &Severities::new(m).unwrap());
+        let r = scan("a.rs", src, &only_scope(m));
         assert_eq!((r.violations.len(), r.allowed), (0, 0));
     }
 

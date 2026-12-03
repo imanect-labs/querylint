@@ -76,6 +76,15 @@ pub(crate) const AT_ADD_COLUMN: i64 = 1;
 pub(crate) const AT_DROP_COLUMN: i64 = 15;
 pub(crate) const OBJECT_COLUMN: i64 = 7;
 pub(crate) const OBJECT_TABLE: i64 = 42;
+pub(crate) const BOOL_NOT: i64 = 3;
+pub(crate) const SUBLINK_ANY: i64 = 3;
+pub(crate) const AT_DROP_NOT_NULL: i64 = 5;
+pub(crate) const AT_SET_NOT_NULL: i64 = 6;
+pub(crate) const AT_ADD_CONSTRAINT: i64 = 18;
+pub(crate) const CONSTR_NOTNULL: i64 = 2;
+pub(crate) const CONSTR_IDENTITY: i64 = 4;
+pub(crate) const CONSTR_PRIMARY: i64 = 7;
+pub(crate) const NULLTEST_IS_NOT_NULL: i64 = 2;
 
 #[cfg(test)]
 mod tests {

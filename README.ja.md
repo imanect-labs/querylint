@@ -42,7 +42,7 @@ SELECT * FROM documents WHERE tenant_id = $1 OR id = $2    -- これも読める
 | SQLFluff・sqruff | SQL の書き方（スタイル・整形） |
 | squawk | migration を安全に流せるか（ロック・書き換え） |
 | sqlx（コンパイル時検査） | 型が合うか（本物のデータベースが要る） |
-| **querylint** | アプリ内の SQL が**何をするか**（認可のスコープ、今後さらに拡張）。データベース不要 |
+| **querylint** | アプリ内の SQL が**何をするか**（認可のスコープ・事故・黙って間違う結果）。データベース不要 |
 
 ## 検査
 
@@ -74,12 +74,31 @@ SELECT * FROM documents WHERE tenant_id = $1 OR id = $2    -- これも読める
 querylint が示せるのは**条件があること**までです。`$1` に何を入れたかは見ないので、実行時の仕組み
 （PostgreSQL の行レベルセキュリティなど）と組み合わせてください。
 
+### 事故防止（`safety/*`）
+
+テナントに関係なく起きる事故を防ぎます。
+
+| 規則 | 内容 | 既定 |
+|---|---|---|
+| `safety/delete-without-where` | WHERE の無い `DELETE`（全行が消える） | error |
+| `safety/update-without-where` | WHERE の無い `UPDATE`（全行が書き換わる） | error |
+| `safety/truncate` | アプリのコードの `TRUNCATE` | error |
+| `safety/drop` | アプリのコードの `DROP` | error |
+
+### 正しさの罠（`correctness/*`）
+
+動くが、黙って間違った結果を返す SQL です。
+
+| 規則 | 内容 | 既定 |
+|---|---|---|
+| `correctness/null-comparison` | `x = NULL`・`x <> NULL`・`x NOT IN (..., NULL)`（決して真にならない） | error |
+| `correctness/not-in-subquery` | `NOT IN (SELECT col ...)` で `col` が NOT NULL と分からない（スキーマか `IS NOT NULL` の条件で判定）。NULL が 1 つあると 0 件になる | warn |
+| `correctness/limit-without-order` | 最上位の `LIMIT` / `OFFSET` に `ORDER BY` が無い（`LIMIT 1` だけのものと `FOR UPDATE` のキューは除く） | warn |
+
 ## 今後の検査（予定）
 
 | 分類 | 例 | 何が起きるか |
 |---|---|---|
-| 事故防止 | WHERE の無い `UPDATE` / `DELETE`、アプリ内の `TRUNCATE` / `DROP` | 全行が書き換わる・消える |
-| 正しさの罠 | `x = NULL`、NULL を含み得る列への `NOT IN (SELECT ...)`、`ORDER BY` の無い `LIMIT` | 黙って間違った結果を返す |
 | スキーマ照合 | 存在しない表・列、NOT NULL の列を入れ忘れた INSERT | 本番で初めてエラーになる |
 | 性能 | インデックスの無い列での絞り込み、`LIKE '%x'`、インデックス列を関数で包む | 遅いクエリ |
 | インジェクション | 値を埋め込んで組み立てた SQL | SQL インジェクション |

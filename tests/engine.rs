@@ -28,6 +28,8 @@ fn tenant(sql: &str) -> Vec<(Rule, String)> {
     let s = schema();
     check(sql, &s, &[scope("tenant", &["tenant_id"])])
         .into_iter()
+        // This file specifies the scope pack; the safety and correctness packs are in tests/packs.rs.
+        .filter(|f| matches!(f.rule.pack(), "scope" | "syntax"))
         .map(|f| (f.rule, f.table))
         .collect()
 }
@@ -428,7 +430,13 @@ fn parse_error_is_reported_once() {
 fn scopes_are_independent() {
     let s = schema();
     let scopes = [scope("tenant", &["tenant_id"]), scope("org", &["org"])];
-    let f = check("SELECT id FROM users WHERE tenant_id = $1", &s, &scopes);
+    let scope_findings = |sql: &str| -> Vec<querylint::Finding> {
+        check(sql, &s, &scopes)
+            .into_iter()
+            .filter(|f| f.rule.pack() == "scope")
+            .collect()
+    };
+    let f = scope_findings("SELECT id FROM users WHERE tenant_id = $1");
     assert_eq!(f.len(), 1);
     assert_eq!(
         (f[0].rule, f[0].scope.as_str()),

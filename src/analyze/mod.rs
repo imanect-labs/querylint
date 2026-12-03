@@ -18,6 +18,7 @@
 //! Statically we can only tell that "a condition exists"; what is bound to `$1` is not examined (that is the job of the runtime layer, i.e. RLS and
 //! the tenant-context-aware executor).
 
+mod general;
 mod level;
 mod stmt;
 
@@ -68,7 +69,7 @@ pub fn check(sql: &str, schema: &Schema, scopes: &[ScopeSpec]) -> Vec<Finding> {
             }];
         }
     };
-    let mut out = Vec::new();
+    let mut out = general::check_general(&tree, schema);
     for scope in scopes {
         let mut a = Analyzer {
             ctx: Ctx { schema, scope },

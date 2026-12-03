@@ -77,6 +77,20 @@ pub enum Msg {
     },
     /// TRUNCATE of a scoped table.
     Truncate { table: String },
+    /// DELETE without WHERE.
+    DeleteWithoutWhere { table: String },
+    /// UPDATE without WHERE.
+    UpdateWithoutWhere { table: String },
+    /// TRUNCATE in application code.
+    TruncateAny { tables: Vec<String> },
+    /// DROP in application code.
+    Drop { names: Vec<String> },
+    /// A comparison with NULL that is never true.
+    NullComparison { op: String },
+    /// `NOT IN (SELECT column ...)` where the column may be NULL (`None`: could not tell which column).
+    NotInSubquery { column: Option<String> },
+    /// LIMIT / OFFSET without ORDER BY.
+    LimitWithoutOrder,
 }
 
 fn either(cols: &[String]) -> String {
@@ -232,6 +246,52 @@ impl Msg {
             }
             (Msg::Truncate { table }, Ja) => {
                 format!("スコープ表 `{table}` を TRUNCATE している（全スコープの行が消える）")
+            }
+            (Msg::DeleteWithoutWhere { table }, En) => {
+                format!("DELETE from `{table}` has no WHERE (every row is deleted)")
+            }
+            (Msg::DeleteWithoutWhere { table }, Ja) => {
+                format!("表 `{table}` の DELETE に WHERE が無い（全行が消える）")
+            }
+            (Msg::UpdateWithoutWhere { table }, En) => {
+                format!("UPDATE of `{table}` has no WHERE (every row is changed)")
+            }
+            (Msg::UpdateWithoutWhere { table }, Ja) => {
+                format!("表 `{table}` の UPDATE に WHERE が無い（全行が書き換わる）")
+            }
+            (Msg::TruncateAny { tables }, En) => format!(
+                "TRUNCATE in application code ({}): every row is deleted",
+                tables.join(", ")
+            ),
+            (Msg::TruncateAny { tables }, Ja) => format!(
+                "アプリのコードで TRUNCATE している（{}）。全行が消える",
+                tables.join(", ")
+            ),
+            (Msg::Drop { names }, En) => {
+                format!("DROP in application code ({})", names.join(", "))
+            }
+            (Msg::Drop { names }, Ja) => {
+                format!("アプリのコードで DROP している（{}）", names.join(", "))
+            }
+            (Msg::NullComparison { op }, En) => format!(
+                "`{op} NULL` is never true; use `IS NULL` / `IS NOT NULL` (or IS [NOT] DISTINCT FROM)"
+            ),
+            (Msg::NullComparison { op }, Ja) => format!(
+                "`{op} NULL` は決して真にならない。`IS NULL` / `IS NOT NULL`（か IS [NOT] DISTINCT FROM）を使う"
+            ),
+            (Msg::NotInSubquery { column }, En) => format!(
+                "NOT IN (SELECT {}...) returns no rows as soon as the subquery yields a NULL; use NOT EXISTS, or select a NOT NULL column",
+                column.as_deref().map_or(String::new(), |c| format!("{c} "))
+            ),
+            (Msg::NotInSubquery { column }, Ja) => format!(
+                "NOT IN (SELECT {}...) はサブクエリが NULL を 1 つでも返すと 0 件になる。NOT EXISTS を使うか、NOT NULL の列を選ぶ",
+                column.as_deref().map_or(String::new(), |c| format!("{c} "))
+            ),
+            (Msg::LimitWithoutOrder, En) => {
+                "LIMIT / OFFSET without ORDER BY: which rows come back is unspecified".into()
+            }
+            (Msg::LimitWithoutOrder, Ja) => {
+                "ORDER BY の無い LIMIT / OFFSET（どの行が返るかは決まらない）".into()
             }
         }
     }
@@ -480,6 +540,16 @@ mod tests {
                 columns: c(),
             },
             Msg::Truncate { table: t() },
+            Msg::DeleteWithoutWhere { table: t() },
+            Msg::UpdateWithoutWhere { table: t() },
+            Msg::TruncateAny { tables: vec![t()] },
+            Msg::Drop { names: vec![t()] },
+            Msg::NullComparison { op: "=".into() },
+            Msg::NotInSubquery {
+                column: Some("c".into()),
+            },
+            Msg::NotInSubquery { column: None },
+            Msg::LimitWithoutOrder,
         ]
     }
 
