@@ -20,11 +20,19 @@
 //! Statically we can only tell that "a condition exists"; what is bound to `$1` is not examined (that is the job of the runtime layer, i.e. RLS and
 //! the tenant-context-aware executor).
 
+pub mod design;
+mod facts;
 mod general;
 mod level;
 mod performance;
+mod policy_rules;
+mod privilege;
+mod query;
 mod schema_rules;
+mod shape;
 mod stmt;
+
+pub use facts::{sql_facts, SqlFacts};
 
 use std::collections::HashSet;
 
@@ -32,6 +40,7 @@ use serde_json::Value;
 
 use crate::ast::{field, list};
 use crate::message::{Lang, Msg};
+use crate::policy::Policy;
 use crate::rules::Rule;
 use crate::schema::{relname, Schema, ScopeSpec};
 use level::Ctx;
@@ -56,12 +65,42 @@ impl Finding {
     }
 }
 
-/// Checks SQL. Each of the `scopes` is checked independently.
-pub fn check(sql: &str, schema: &Schema, scopes: &[ScopeSpec]) -> Vec<Finding> {
-    let tree = match pg_query::parse(sql)
+/// What checking one statement needs besides the SQL.
+#[derive(Debug, Clone, Copy)]
+pub struct Context<'a> {
+    pub schema: &'a Schema,
+    pub scopes: &'a [ScopeSpec],
+    pub policy: &'a Policy,
+    /// The file the SQL is in, relative to the repository root (empty when unknown), for the
+    /// rules that allow some files only.
+    pub path: &'a str,
+}
+
+/// Parses SQL into the JSON form of the pg_query syntax tree.
+pub(crate) fn parse(sql: &str) -> Result<Value, String> {
+    pg_query::parse(sql)
         .map_err(|e| e.to_string())
         .and_then(|r| serde_json::to_value(&r.protobuf).map_err(|e| e.to_string()))
-    {
+}
+
+/// Checks SQL with no project policy. Each of the `scopes` is checked independently.
+pub fn check(sql: &str, schema: &Schema, scopes: &[ScopeSpec]) -> Vec<Finding> {
+    let policy = Policy::default();
+    check_in(
+        sql,
+        &Context {
+            schema,
+            scopes,
+            policy: &policy,
+            path: "",
+        },
+    )
+}
+
+/// Checks SQL found in application code (or a `.sql` query file).
+pub fn check_in(sql: &str, cx: &Context<'_>) -> Vec<Finding> {
+    let (schema, scopes) = (cx.schema, cx.scopes);
+    let tree = match parse(sql) {
         Ok(t) => t,
         Err(e) => {
             return vec![Finding {
@@ -76,6 +115,9 @@ pub fn check(sql: &str, schema: &Schema, scopes: &[ScopeSpec]) -> Vec<Finding> {
     let mut out = general::check_general(&tree, schema);
     out.extend(schema_rules::check_schema(&tree, schema));
     out.extend(performance::check_performance(&tree, schema));
+    out.extend(privilege::check_privilege(&tree, cx));
+    out.extend(shape::check_shape(&tree, cx));
+    out.extend(policy_rules::check_policy(&tree, cx));
     for scope in scopes {
         let mut a = Analyzer {
             ctx: Ctx { schema, scope },
@@ -140,7 +182,7 @@ impl Analyzer<'_> {
 }
 
 /// Collects every `RangeVar` (object with `relname`) in the syntax tree.
-fn collect_rangevars<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
+pub(super) fn collect_rangevars<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
     match v {
         Value::Object(m) => {
             if m.contains_key("relname") && m.contains_key("inh") {

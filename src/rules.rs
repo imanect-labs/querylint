@@ -54,6 +54,68 @@ pub enum Rule {
     InjectionFormatSql,
     /// SQL built at runtime in another way (cannot be checked statically).
     InjectionDynamicSql,
+    /// `GRANT ALL`, or a role given SUPERUSER / CREATEROLE.
+    PrivilegeGrantAll,
+    /// Row-level security turned off or bypassed.
+    PrivilegeRlsBypass,
+    /// `SET ROLE` / `SET SESSION AUTHORIZATION` / `set_config('role', ...)`.
+    PrivilegeRoleSwitch,
+    /// A SECURITY DEFINER function that does not pin `search_path`.
+    PrivilegeSecurityDefiner,
+    /// A write to a session setting RLS trusts, outside the files allowed to.
+    PrivilegeTenantContextForge,
+    /// `SELECT *` / `t.*` in the result, or `RETURNING *`.
+    FetchSelectStar,
+    /// A read of a large table with neither WHERE nor LIMIT.
+    FetchUnbounded,
+    /// Rows fetched with `fetch_all` and then filtered in Rust.
+    FetchFilterInApp,
+    /// A query run inside a loop.
+    FetchNPlusOne,
+    /// `count(*)` used only to test whether a row exists.
+    FetchCountForExistence,
+    /// A table read without a configured required condition (e.g. `deleted_at IS NULL`).
+    FilterRequiredPredicate,
+    /// A sensitive column read outside the files allowed to.
+    ColumnSensitiveRead,
+    /// An UPDATE of a column configured as immutable.
+    ColumnImmutableWrite,
+    /// A LIKE pattern built from an unescaped value and `%`.
+    InjectionLikeWildcard,
+    /// An UPDATE that does not compare the optimistic-lock column.
+    ScopeWriteWithoutVersion,
+    /// SQL on a table outside the files that own it.
+    BoundaryTableOwner,
+    /// SQL on a scoped table run on a forbidden executor.
+    BoundaryExecutor,
+    /// A table without a required scope column.
+    DesignTableWithoutScope,
+    /// A scoped table without row-level security and a policy.
+    DesignRlsMissing,
+    /// A foreign key whose columns no index starts with.
+    DesignFkWithoutIndex,
+    /// A money-like column declared as a binary floating-point type.
+    DesignMoneyAsFloat,
+    /// A column declared as `timestamp` (without time zone).
+    DesignTimestampWithoutTz,
+    /// The number of `.bind()` calls differs from the parameters of the SQL.
+    CorrectnessBindCount,
+    /// FROM items with no condition linking them (a cartesian product).
+    CorrectnessCartesianJoin,
+    /// `BETWEEN` on a timestamp column (both ends inclusive).
+    CorrectnessBetweenTimestamp,
+    /// `SELECT DISTINCT` over a join.
+    CorrectnessDistinctHidesJoin,
+    /// `ORDER BY random()`.
+    CorrectnessOrderByRandom,
+    /// OFFSET pagination with a parameter or a large literal.
+    PerformanceDeepOffset,
+    /// `a = $1 OR b = $2` across columns of a table.
+    PerformanceOrAcrossColumns,
+    /// A queue-style `FOR UPDATE ... LIMIT` without `SKIP LOCKED` / `NOWAIT`.
+    OpsForUpdateQueue,
+    /// Two functions lock the same tables in opposite orders.
+    OpsLockOrder,
 }
 
 impl Rule {
@@ -81,6 +143,37 @@ impl Rule {
         Rule::PerformanceUnindexedFilter,
         Rule::InjectionFormatSql,
         Rule::InjectionDynamicSql,
+        Rule::PrivilegeGrantAll,
+        Rule::PrivilegeRlsBypass,
+        Rule::PrivilegeRoleSwitch,
+        Rule::PrivilegeSecurityDefiner,
+        Rule::PrivilegeTenantContextForge,
+        Rule::FetchSelectStar,
+        Rule::FetchUnbounded,
+        Rule::FetchFilterInApp,
+        Rule::FetchNPlusOne,
+        Rule::FetchCountForExistence,
+        Rule::FilterRequiredPredicate,
+        Rule::ColumnSensitiveRead,
+        Rule::ColumnImmutableWrite,
+        Rule::InjectionLikeWildcard,
+        Rule::ScopeWriteWithoutVersion,
+        Rule::BoundaryTableOwner,
+        Rule::BoundaryExecutor,
+        Rule::DesignTableWithoutScope,
+        Rule::DesignRlsMissing,
+        Rule::DesignFkWithoutIndex,
+        Rule::DesignMoneyAsFloat,
+        Rule::DesignTimestampWithoutTz,
+        Rule::CorrectnessBindCount,
+        Rule::CorrectnessCartesianJoin,
+        Rule::CorrectnessBetweenTimestamp,
+        Rule::CorrectnessDistinctHidesJoin,
+        Rule::CorrectnessOrderByRandom,
+        Rule::PerformanceDeepOffset,
+        Rule::PerformanceOrAcrossColumns,
+        Rule::OpsForUpdateQueue,
+        Rule::OpsLockOrder,
     ];
 
     /// The stable identifier, e.g. `scope/missing-predicate`.
@@ -108,6 +201,37 @@ impl Rule {
             Rule::PerformanceUnindexedFilter => "performance/unindexed-filter",
             Rule::InjectionFormatSql => "injection/format-sql",
             Rule::InjectionDynamicSql => "injection/dynamic-sql",
+            Rule::PrivilegeGrantAll => "privilege/grant-all",
+            Rule::PrivilegeRlsBypass => "privilege/rls-bypass",
+            Rule::PrivilegeRoleSwitch => "privilege/role-switch",
+            Rule::PrivilegeSecurityDefiner => "privilege/security-definer",
+            Rule::PrivilegeTenantContextForge => "privilege/tenant-context-forge",
+            Rule::FetchSelectStar => "fetch/select-star",
+            Rule::FetchUnbounded => "fetch/unbounded",
+            Rule::FetchFilterInApp => "fetch/filter-in-app",
+            Rule::FetchNPlusOne => "fetch/n-plus-one",
+            Rule::FetchCountForExistence => "fetch/count-for-existence",
+            Rule::FilterRequiredPredicate => "filter/required-predicate",
+            Rule::ColumnSensitiveRead => "column/sensitive-read",
+            Rule::ColumnImmutableWrite => "column/immutable-write",
+            Rule::InjectionLikeWildcard => "injection/like-wildcard",
+            Rule::ScopeWriteWithoutVersion => "scope/write-without-version",
+            Rule::BoundaryTableOwner => "boundary/table-owner",
+            Rule::BoundaryExecutor => "boundary/executor",
+            Rule::DesignTableWithoutScope => "design/table-without-scope",
+            Rule::DesignRlsMissing => "design/rls-missing",
+            Rule::DesignFkWithoutIndex => "design/fk-without-index",
+            Rule::DesignMoneyAsFloat => "design/money-as-float",
+            Rule::DesignTimestampWithoutTz => "design/timestamp-without-tz",
+            Rule::CorrectnessBindCount => "correctness/bind-count",
+            Rule::CorrectnessCartesianJoin => "correctness/cartesian-join",
+            Rule::CorrectnessBetweenTimestamp => "correctness/between-timestamp",
+            Rule::CorrectnessDistinctHidesJoin => "correctness/distinct-hides-join",
+            Rule::CorrectnessOrderByRandom => "correctness/order-by-random",
+            Rule::PerformanceDeepOffset => "performance/deep-offset",
+            Rule::PerformanceOrAcrossColumns => "performance/or-across-columns",
+            Rule::OpsForUpdateQueue => "ops/for-update-queue",
+            Rule::OpsLockOrder => "ops/lock-order",
         }
     }
 
@@ -138,7 +262,21 @@ impl Rule {
             | Rule::PerformanceFunctionOnIndexedColumn
             | Rule::PerformanceUnindexedFilter
             // Dynamic SQL is often legitimate (a query builder with bind parameters).
-            | Rule::InjectionDynamicSql => Severity::Warn,
+            | Rule::InjectionDynamicSql
+            // Costs that depend on data sizes and access patterns a linter cannot see, and
+            // designs that may be deliberate.
+            | Rule::FetchUnbounded
+            | Rule::FetchFilterInApp
+            | Rule::FetchNPlusOne
+            | Rule::FetchCountForExistence
+            | Rule::DesignFkWithoutIndex
+            | Rule::DesignTimestampWithoutTz
+            | Rule::CorrectnessDistinctHidesJoin
+            | Rule::CorrectnessOrderByRandom
+            | Rule::PerformanceDeepOffset
+            | Rule::PerformanceOrAcrossColumns
+            | Rule::OpsForUpdateQueue
+            | Rule::OpsLockOrder => Severity::Warn,
             _ => Severity::Error,
         }
     }

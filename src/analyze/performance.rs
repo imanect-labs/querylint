@@ -17,11 +17,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde_json::Value;
 
 use super::general::collect_cte_names;
+use super::query::{and_terms, finding, levels, op_name, walk_expr, Level};
 use super::Finding;
-use crate::ast::{self, field, int, list, location, node, node_of, sval, svals, text};
+use crate::ast::{self, field, int, list, location, node, node_of, svals, text};
 use crate::message::Msg;
 use crate::rules::Rule;
-use crate::schema::{relname, IndexKey, Schema};
+use crate::schema::{IndexKey, Schema};
 
 const AEXPR_OP_ANY: i64 = 2;
 const AEXPR_IN: i64 = 7;
@@ -43,157 +44,14 @@ pub(super) fn check_performance(tree: &Value, schema: &Schema) -> Vec<Finding> {
         let mut cte = HashSet::new();
         collect_cte_names(stmt, &mut cte);
         levels(stmt, &mut |kind, body| {
-            Level::new(schema, &cte, kind, body).check(&mut out);
+            Level::new(schema, &cte, kind, body).check_performance(&mut out);
         });
     }
     out
 }
 
-/// Calls `f` for every SELECT / UPDATE / DELETE in the tree.
-fn levels(v: &Value, f: &mut impl FnMut(&str, &Value)) {
-    match v {
-        Value::Object(m) => {
-            for (k, child) in m {
-                if matches!(k.as_str(), "SelectStmt" | "UpdateStmt" | "DeleteStmt") {
-                    f(k, child);
-                }
-                levels(child, f);
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                levels(child, f);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// One query level: its tables and the predicates that filter them.
-struct Level<'a> {
-    schema: &'a Schema,
-    /// Reference name (alias or table name) → tables of the schema it names.
-    aliases: BTreeMap<String, BTreeSet<String>>,
-    /// Whether every FROM item is a table the schema knows the columns of.
-    closed: bool,
-    /// Whether every FROM item is a plain table reference (no CTE, subquery or function).
-    only_tables: bool,
-    /// WHERE and inner-join ON conditions.
-    quals: Vec<&'a Value>,
-    /// Outer-join ON conditions (used only for their join columns).
-    outer_quals: Vec<&'a Value>,
-    /// `JOIN ... USING (...)` columns.
-    using: Vec<String>,
-}
-
-impl<'a> Level<'a> {
-    fn new(schema: &'a Schema, cte: &HashSet<String>, kind: &str, body: &'a Value) -> Self {
-        let mut l = Level {
-            schema,
-            aliases: BTreeMap::new(),
-            closed: true,
-            only_tables: true,
-            quals: Vec::new(),
-            outer_quals: Vec::new(),
-            using: Vec::new(),
-        };
-        let mut items: Vec<&Value> = Vec::new();
-        if kind != "SelectStmt" {
-            if let Some(rv) = field(body, "relation") {
-                l.add_table(rv, cte);
-            }
-        }
-        let from = match kind {
-            "DeleteStmt" => list(body, "using_clause"),
-            _ => list(body, "from_clause"),
-        };
-        items.extend(from);
-        while let Some(item) = items.pop() {
-            match node(item) {
-                Some(("RangeVar", rv)) => l.add_table(rv, cte),
-                Some(("JoinExpr", j)) => {
-                    // Only inner joins: an outer join's ON does not filter the preserved side.
-                    if int(j, "jointype") == ast::JOIN_INNER {
-                        l.quals.extend(field(j, "quals"));
-                    } else {
-                        l.outer_quals.extend(field(j, "quals"));
-                    }
-                    l.using.extend(
-                        list(j, "using_clause")
-                            .iter()
-                            .filter_map(sval)
-                            .map(str::to_lowercase),
-                    );
-                    items.extend(field(j, "larg"));
-                    items.extend(field(j, "rarg"));
-                }
-                _ => {
-                    l.closed = false;
-                    l.only_tables = false;
-                }
-            }
-        }
-        l.quals.extend(field(body, "where_clause"));
-        l
-    }
-
-    fn add_table(&mut self, rv: &Value, cte: &HashSet<String>) {
-        let schema_name = text(rv, "schemaname");
-        let table = relname(rv);
-        let ours = (schema_name.is_empty() || schema_name == "public") && !cte.contains(&table);
-        if cte.contains(&table) {
-            self.only_tables = false;
-        }
-        // `users AS u(a, b)` renames the columns: they no longer match the schema.
-        let renamed = field(rv, "alias").is_some_and(|a| !list(a, "colnames").is_empty());
-        if renamed {
-            self.only_tables = false;
-        }
-        if !ours || renamed || self.schema.columns(&table).is_none() || self.schema.is_view(&table)
-        {
-            self.closed = false;
-            return;
-        }
-        let name = field(rv, "alias")
-            .map(|a| text(a, "aliasname").to_lowercase())
-            .filter(|a| !a.is_empty())
-            .unwrap_or_else(|| table.clone());
-        self.aliases.entry(name).or_default().insert(table);
-    }
-
-    fn tables(&self) -> BTreeSet<&String> {
-        self.aliases.values().flatten().collect()
-    }
-
-    /// The table and column a `ColumnRef` certainly names.
-    fn resolve(&self, colref: &Value) -> Option<(String, String)> {
-        let fields = svals(list(colref, "fields"))?;
-        match fields.as_slice() {
-            [col] => {
-                let col = col.to_lowercase();
-                if !self.closed {
-                    return None;
-                }
-                let mut holders = self
-                    .tables()
-                    .into_iter()
-                    .filter(|t| self.schema.has_column(t, &col) == Some(true));
-                let table = holders.next()?;
-                holders.next().is_none().then(|| (table.clone(), col))
-            }
-            [.., q, col] => {
-                let tables = self.aliases.get(&q.to_lowercase())?;
-                let [table] = tables.iter().collect::<Vec<_>>()[..] else {
-                    return None;
-                };
-                let col = col.to_lowercase();
-                (self.schema.has_column(table, &col) == Some(true)).then(|| (table.clone(), col))
-            }
-            [] => None,
-        }
-    }
-
-    fn check(&self, out: &mut Vec<Finding>) {
+impl Level<'_> {
+    pub(super) fn check_performance(&self, out: &mut Vec<Finding>) {
         for q in &self.quals {
             walk_expr(q, &mut |kind, body| {
                 if kind == "AExpr" {
@@ -310,27 +168,6 @@ impl<'a> Level<'a> {
         }
     }
 
-    /// Whether an expression reads a column of this level's tables.
-    fn reads_level(&self, v: &Value) -> bool {
-        let mut found = false;
-        walk_expr(v, &mut |kind, body| {
-            if kind == "ColumnRef" {
-                found |= self.resolve(body).is_some();
-            }
-        });
-        found
-    }
-
-    fn reads_table(&self, v: &Value, table: &str) -> bool {
-        let mut found = false;
-        walk_expr(v, &mut |kind, body| {
-            if kind == "ColumnRef" {
-                found |= self.resolve(body).is_some_and(|(t, _)| t == table);
-            }
-        });
-        found
-    }
-
     /// Tables filtered only on columns that lead no index.
     fn unindexed(&self, out: &mut Vec<Finding>) {
         let mut filtered: BTreeMap<String, (BTreeSet<String>, Option<usize>)> = BTreeMap::new();
@@ -437,20 +274,6 @@ impl<'a> Level<'a> {
     }
 }
 
-fn finding(rule: Rule, table: String, location: Option<usize>, msg: Msg) -> Finding {
-    Finding {
-        rule,
-        scope: String::new(),
-        table,
-        location,
-        msg,
-    }
-}
-
-fn op_name(e: &Value) -> &str {
-    list(e, "name").last().and_then(sval).unwrap_or("")
-}
-
 /// The string literal a pattern starts with: `'%x'`, `'%' || $1`, `'%x'::text`.
 fn leading_literal(v: &Value) -> Option<String> {
     match node(v)? {
@@ -501,41 +324,5 @@ fn wrapped_column(v: &Value) -> Option<(String, &Value)> {
             .then(|| (format!("::{ty}"), col))
         }
         _ => None,
-    }
-}
-
-/// Top-level `AND` terms.
-fn and_terms<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
-    if let Some(b) = node_of(v, "BoolExpr") {
-        if int(b, "boolop") == ast::BOOL_AND {
-            for a in list(b, "args") {
-                and_terms(a, out);
-            }
-            return;
-        }
-    }
-    out.push(v);
-}
-
-/// Calls `f(kind, body)` for every node of an expression, not descending into subqueries.
-fn walk_expr(v: &Value, f: &mut impl FnMut(&str, &Value)) {
-    match v {
-        Value::Object(m) => {
-            for (k, child) in m {
-                if k == "SubLink" || k == "SelectStmt" {
-                    continue;
-                }
-                if k.chars().next().is_some_and(char::is_uppercase) {
-                    f(k, child);
-                }
-                walk_expr(child, f);
-            }
-        }
-        Value::Array(items) => {
-            for child in items {
-                walk_expr(child, f);
-            }
-        }
-        _ => {}
     }
 }

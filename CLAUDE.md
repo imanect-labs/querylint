@@ -7,10 +7,12 @@ checks and `CONTRIBUTING.md` for the ground rules; this file only adds what an a
 
 | Path | Role |
 |---|---|
-| `src/schema.rs` | Schema (tables → ordered columns) replayed from migration DDL; scope definitions |
-| `src/analyze/` | The language-independent core: one SQL string → findings. `level.rs` resolves columns and builds equality classes (union-find); `stmt.rs` walks statements |
+| `src/schema/` | Schema (tables → ordered columns, types, indexes, RLS) replayed from migration DDL; scope definitions |
+| `src/analyze/` | The language-independent core: one SQL string → findings. `level.rs` resolves columns and builds equality classes (union-find) for the scope pack; `stmt.rs` walks statements; `query.rs` attributes columns to tables per query level for the other packs; one module per pack (`general`, `schema_rules`, `performance`, `privilege`, `shape`, `policy_rules`, `design`); `facts.rs` gives the runner facts about a statement |
 | `src/extract.rs` | Pulls SQL out of Rust sources (sqlx calls), resolves `const`s lexically, reads line comments |
-| `src/runner.rs` | Config, repository scan (`git ls-files`), allow comments |
+| `src/calls.rs` | Facts about each sqlx call in Rust (binds, terminal method, executor, loops, enclosing function, how the result is used) |
+| `src/policy.rs` | `[policy]`: the project's conventions, name and path patterns |
+| `src/runner/` | Config, repository scan (`git ls-files`), allow comments; `migrations.rs` lints migrations; `rust_rules.rs` combines call facts with SQL facts |
 | `src/baseline.rs` | Ratchet baseline (path, scope, rule, table, query fingerprint) |
 | `tests/engine.rs` | Engine behaviour, one SQL per assertion — the specification |
 

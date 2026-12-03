@@ -5,6 +5,8 @@
 
 use std::fmt::Write as _;
 
+mod more;
+
 /// Output language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -111,6 +113,92 @@ pub enum Msg {
     FormatSql,
     /// SQL built at runtime that cannot be checked.
     DynamicSql,
+    /// `GRANT ALL`, SUPERUSER or CREATEROLE (`what` names which).
+    GrantAll { what: String },
+    /// Row-level security turned off or bypassed (`how` names the statement).
+    RlsBypass { how: String },
+    /// The database role is switched.
+    RoleSwitch { setting: String },
+    /// A SECURITY DEFINER function without a pinned `search_path`.
+    SecurityDefiner { function: String },
+    /// A session setting RLS trusts is written outside the allowed files.
+    TenantContextForge { setting: String },
+    /// `SELECT *` / `t.*` (or `RETURNING *` when `returning`).
+    SelectStar { returning: bool },
+    /// A large table read with neither WHERE nor LIMIT.
+    Unbounded { table: String },
+    /// `fetch_all` followed by filtering in Rust.
+    FilterInApp,
+    /// A query inside a loop.
+    NPlusOne,
+    /// `count(*)` used only to test existence.
+    CountForExistence,
+    /// A table read without a required condition.
+    RequiredPredicate {
+        table: String,
+        filter: String,
+        condition: String,
+    },
+    /// A sensitive column read outside the allowed files.
+    SensitiveRead { table: String, column: String },
+    /// An immutable column rewritten.
+    ImmutableWrite { table: String, column: String },
+    /// A LIKE pattern from an unescaped value.
+    LikeWildcard,
+    /// An UPDATE that does not compare the version column.
+    WriteWithoutVersion { table: String, column: String },
+    /// A table queried outside its owners.
+    TableOwner { table: String },
+    /// A scoped table queried on a forbidden executor.
+    Executor { table: String, executor: String },
+    /// A table without a required scope column.
+    TableWithoutScope {
+        table: String,
+        scope: String,
+        columns: Vec<String>,
+    },
+    /// A scoped table without RLS (`enabled`: RLS is on but no policy exists).
+    RlsMissing {
+        table: String,
+        scope: String,
+        enabled: bool,
+    },
+    /// A foreign key no index starts with.
+    FkWithoutIndex {
+        table: String,
+        columns: Vec<String>,
+        references: String,
+    },
+    /// A money-like column of a binary floating-point type.
+    MoneyAsFloat {
+        table: String,
+        column: String,
+        ty: String,
+    },
+    /// A `timestamp` column without time zone.
+    TimestampWithoutTz { table: String, column: String },
+    /// `.bind()` count differs from the SQL parameters.
+    BindCount { binds: usize, params: usize },
+    /// FROM items with no linking condition.
+    CartesianJoin { tables: Vec<String> },
+    /// BETWEEN on a timestamp column.
+    BetweenTimestamp { column: String },
+    /// SELECT DISTINCT over a join.
+    DistinctHidesJoin,
+    /// ORDER BY random().
+    OrderByRandom,
+    /// OFFSET with a parameter or a large literal.
+    DeepOffset,
+    /// OR across columns of a table.
+    OrAcrossColumns { table: String, columns: Vec<String> },
+    /// FOR UPDATE ... LIMIT without SKIP LOCKED / NOWAIT.
+    ForUpdateQueue,
+    /// Tables locked in the opposite order elsewhere.
+    LockOrder {
+        first: String,
+        second: String,
+        other: String,
+    },
 }
 
 /// `lower(col)`, or `col::date` for a cast (`function` is then `::date`).
@@ -369,6 +457,7 @@ impl Msg {
                 "表 `{table}` への INSERT が {} を入れていない（NOT NULL で既定値が無いので失敗する）",
                 either(columns).replace(" / ", "・")
             ),
+            (m, lang) => more::render(m, lang),
         }
     }
 }
@@ -648,6 +737,9 @@ mod tests {
             Msg::FormatSql,
             Msg::DynamicSql,
         ]
+        .into_iter()
+        .chain(more::samples())
+        .collect()
     }
 
     #[test]

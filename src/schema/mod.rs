@@ -54,6 +54,8 @@ pub struct Index {
     pub keys: Vec<IndexKey>,
     /// Columns the WHERE clause of a partial index reads (empty for a full index).
     pub predicate: Vec<String>,
+    /// UNIQUE or PRIMARY KEY: an equality on every key finds at most one row.
+    pub unique: bool,
 }
 
 impl Index {
@@ -79,6 +81,12 @@ pub(crate) struct Table {
     columns_known: bool,
     /// Whether a BEFORE INSERT trigger may fill columns an INSERT omits.
     before_insert_trigger: bool,
+    /// Column → last name of its type (`int4`, `timestamptz`, ...).
+    types: BTreeMap<String, String>,
+    /// ENABLE ROW LEVEL SECURITY.
+    rls: bool,
+    /// Names of the policies on the table (CREATE POLICY less DROP POLICY).
+    pub(crate) policies: std::collections::BTreeSet<String>,
 }
 
 /// Tables and views by name (lowercase).
@@ -142,6 +150,26 @@ impl Schema {
         self.tables
             .get(table)
             .is_some_and(|t| t.before_insert_trigger)
+    }
+
+    /// The type of a column (last name: `int4`, `timestamptz`, `float8`, ...).
+    pub fn column_type(&self, table: &str, column: &str) -> Option<&str> {
+        self.tables
+            .get(table)
+            .and_then(|t| t.types.get(column))
+            .map(String::as_str)
+    }
+
+    /// Whether row-level security is enabled on the table.
+    pub fn rls_enabled(&self, table: &str) -> bool {
+        self.tables.get(table).is_some_and(|t| t.rls)
+    }
+
+    /// Whether any policy is defined on the table.
+    pub fn has_policy(&self, table: &str) -> bool {
+        self.tables
+            .get(table)
+            .is_some_and(|t| !t.policies.is_empty())
     }
 
     /// Whether the column is NOT NULL. `None` when the table or column is unknown.
