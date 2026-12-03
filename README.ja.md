@@ -1,0 +1,113 @@
+# querylint
+
+[English](README.md)
+
+**アプリケーションのコードに埋め込まれた PostgreSQL の SQL を、意味まで読んで検査するリンタ。**
+
+querylint は、アプリが PostgreSQL に送る SQL を **PostgreSQL 本体のパーサ**
+（[libpg_query](https://github.com/pganalyze/libpg_query)）で読み、**migration** からスキーマを知り、
+データベースに繋がずに「その SQL が何をするか」を検査します。
+
+> **状態: 公開前（0.1 を準備中）。** 最初の検査群（テナント・認可のスコープ）は、実運用中のマルチテナントの
+> コードベース（SQL 約 950 本）のために作り、そこで検証しました。0.1 までに検査 ID・設定・メッセージは変わります。メッセージは今は日本語で、
+> 0.1 から英語が既定になります（日本語も引き続き選べます）。
+
+## なぜ必要か
+
+マルチテナントのアプリは 1 つのデータベースを共有します。すべての SQL が「誰の行か」を絞らなければなりません。
+
+```sql
+SELECT * FROM documents WHERE tenant_id = $1 AND id = $2   -- 正しい
+SELECT * FROM documents WHERE id = $2                      -- 他社の文書も読める
+SELECT * FROM documents WHERE tenant_id = $1 OR id = $2    -- これも読める
+```
+
+`tenant_id` という文字列を探すだけの検査は 3 つとも通します。querylint は通しません。**表の参照ごとに**
+（FROM・JOIN・CTE・サブクエリ・LATERAL、SELECT・UPDATE・DELETE）、スコープ列がパラメータに等しいことを
+構文木から示せなければ報告します。
+
+| SQL | 判定 |
+|---|---|
+| `... WHERE tenant_id = $1` / `... AND id = $2` | 許可 |
+| `... WHERE id = $2` | 報告 |
+| `... WHERE tenant_id = $1 OR id = $2` | 報告（`OR` の下は条件とみなさない） |
+| `... WHERE tenant_id != $1` / `IS NOT NULL` / `= ANY($1)` / `= 'acme'` | 報告 |
+| `users u JOIN orders o ON u.id = o.user_id WHERE u.tenant_id = $1` | 報告（`orders` に条件が無い） |
+| `... ON ... AND o.tenant_id = u.tenant_id WHERE u.tenant_id = $1` | 許可（等式で伝播） |
+| `... WHERE tenant_id = $1 AND id IN (SELECT user_id FROM orders)` | 報告（サブクエリは独立に判定） |
+
+## 他の SQL ツールとの違い
+
+| ツール | 見ているもの |
+|---|---|
+| SQLFluff・sqruff | SQL の書き方（スタイル・整形） |
+| squawk | migration を安全に流せるか（ロック・書き換え） |
+| sqlx（コンパイル時検査） | 型が合うか（本物のデータベースが要る） |
+| **querylint** | アプリ内の SQL が**何をするか**（認可のスコープ、今後さらに拡張）。データベース不要 |
+
+## 検査（現在: スコープ）
+
+スコープは設定で決めます。テナント（`tenant_id`）、テナント内の組織（`org`）など、「行が誰のものか」を
+表す列なら何でも扱えます。その列を持つ表がスコープ表になります。
+
+| 規則 | 内容 |
+|---|---|
+| S0 | 解析できない位置・構文（MERGE・LOCK・NATURAL JOIN・実表の列エイリアス・PL/pgSQL の本体）でスコープ表を参照している（fail-closed） |
+| S1 | スコープ表の参照に、トップレベルの `AND` の等式として `スコープ列 = <束縛済みの値>` が無い |
+| S2 | スコープ表への INSERT が、スコープ列に束縛済みの値を入れていない |
+| S3 | スコープ列を書き換えている（UPDATE の SET・ON CONFLICT DO UPDATE の SET） |
+| S4 | ON CONFLICT DO UPDATE の衝突対象にスコープ列が無い（別スコープの行を上書きし得る） |
+| S5 | スコープ表の TRUNCATE |
+
+**束縛済みの値**は、パラメータ（パラメータ側のキャストは可。`tenant_id::varchar(1)` のような列側のキャストは
+不可）、設定した関数（例 `current_tenant()`）、外側の階層で束縛済みの列（相関サブクエリ・LATERAL）、
+束縛済みの値だけを出す派生表の列のいずれかです。再帰 CTE は最大不動点で判定します。
+
+querylint が示せるのは**条件があること**までです。`$1` に何を入れたかは見ないので、実行時の仕組み
+（PostgreSQL の行レベルセキュリティなど）と組み合わせてください。
+
+## 今後の検査（予定）
+
+| 分類 | 例 | 何が起きるか |
+|---|---|---|
+| 事故防止 | WHERE の無い `UPDATE` / `DELETE`、アプリ内の `TRUNCATE` / `DROP` | 全行が書き換わる・消える |
+| 正しさの罠 | `x = NULL`、NULL を含み得る列への `NOT IN (SELECT ...)`、`ORDER BY` の無い `LIMIT` | 黙って間違った結果を返す |
+| スキーマ照合 | 存在しない表・列、NOT NULL の列を入れ忘れた INSERT | 本番で初めてエラーになる |
+| 性能 | インデックスの無い列での絞り込み、`LIKE '%x'`、インデックス列を関数で包む | 遅いクエリ |
+| インジェクション | 値を埋め込んで組み立てた SQL | SQL インジェクション |
+
+## 使い方
+
+```bash
+cargo install --git https://github.com/imanect-labs/querylint
+querylint --config querylint.toml
+#   --all              ベースラインを無視して全指摘を出す（0 で終わる）
+#   --update-baseline  今の指摘でベースラインを書き直す
+#   --list-dynamic     静的に検査できない動的 SQL（format!・QueryBuilder）の位置を出す
+```
+
+設定（`querylint.toml`）の例は [README.md](README.md#usage) を参照してください。
+
+- **スキーマ**は migration から求めます（`CREATE TABLE`・`ADD` / `DROP COLUMN`・名前の変更・`DROP TABLE`・
+  `PARTITION OF`・`LIKE`）。
+- **SQL** は `sqlx::query*` の第 1 引数（文字列リテラル・リテラルだけの `concat!`・`const`。`const` は Rust と
+  同じく内側の定義を優先）から取り出します。`#[cfg(test)]`・`#[test]`・テスト用ファイルは飛ばします。
+- **例外**は明示します。呼び出しの直前 3 行以内に行コメント `// <allow_marker>: allow(<理由>)`（理由必須。
+  直前の別の呼び出しより上のコメントは数えない）。
+- **ベースライン**: 既存の指摘（ファイル・スコープ・規則・表・SQL の指紋）を記録し、CI は**新しい指摘**と、
+  直したのに一覧に残っている指摘でだけ落ちます（ラチェット）。
+
+## 既知の限界
+
+- 実行時に組み立てる SQL（`format!`・`QueryBuilder`）とマクロ呼び出しの中の SQL は見えません
+  （`--list-dynamic` で位置を出せます）。
+- 外部キーによる伝播は意図的に認めません。`AND m.tenant_id = t.tenant_id` を明示してください。
+- 行番号は文字列中の改行から数えます。`\` で行を継いだ文字列や `concat!` ではリテラルの開始行を指します。
+- 対応しているのは今は Rust（sqlx）だけです。生の `.sql` ファイルと他の言語は予定しています。
+
+## ライセンス
+
+[Apache License 2.0](LICENSE-APACHE) と [MIT License](LICENSE-MIT) のどちらかを選んで使えます。
+
+明示的に別の意思表示をしない限り、querylint に取り込むために提出された貢献（Apache-2.0 の定義による）は、
+追加の条件なしに上記のデュアルライセンスで提供されるものとします。

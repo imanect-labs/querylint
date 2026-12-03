@@ -1,0 +1,54 @@
+[package]
+name = "querylint"
+version = "0.1.0"
+edition = "2021"
+description = "A semantic linter for PostgreSQL queries embedded in application code: tenant isolation, authorization scope, and more"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/imanect-labs/querylint"
+readme = "README.md"
+keywords = ["sql", "postgresql", "lint", "security", "multi-tenant"]
+categories = ["development-tools", "command-line-utilities", "database"]
+# Not published yet (pre-release). Remove when the first release is cut.
+publish = false
+
+[[bin]]
+name = "querylint"
+path = "src/main.rs"
+
+[dependencies]
+# The real PostgreSQL parser (libpg_query). A linter that parses SQL differently from the database
+# it guards would be a source of false negatives, so we do not approximate the dialect.
+pg_query = "6.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Extracts SQL passed to sqlx from Rust sources. span-locations gives us line numbers.
+syn = { version = "2", features = ["full", "visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+toml = "0.8"
+
+[lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+large_enum_variant = "deny"
+too_many_arguments = "deny"
+cognitive_complexity = "warn"
+print_stdout = "deny"
+print_stderr = "deny"
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+doc_markdown = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+items_after_statements = "allow"
