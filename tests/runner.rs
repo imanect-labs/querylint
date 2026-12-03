@@ -1,4 +1,4 @@
-//! リポジトリ全体の検査（`runner::scan`）を、一時ディレクトリに作った git リポジトリで確かめる。
+//! Checks repository-wide scanning (`runner::scan`) against a git repository created in a temporary directory.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -72,12 +72,12 @@ fn scans_tracked_sources_against_migrations() {
         "crates/a/src/lib.rs",
         "fn f() {\n    sqlx::query(\"SELECT id FROM node WHERE id = $1\");\n    sqlx::query(\"SELECT code FROM country\");\n}\n",
     );
-    // テスト用のファイルは飛ばす。
+    // Test files are skipped.
     repo.write(
         "crates/a/src/tests.rs",
         "fn g() { sqlx::query(\"SELECT id FROM node\"); }\n",
     );
-    // 読めない Rust は警告にして続ける。
+    // Unparsable Rust becomes a warning and scanning continues.
     repo.write("crates/b/src/lib.rs", "fn (");
     let cfg = Config::parse(CONFIG).unwrap();
     let r = scan(repo.root(), &cfg).unwrap();
@@ -105,7 +105,7 @@ fn non_repository_root_is_an_error() {
     let dir = std::env::temp_dir().join(format!("querylint-nogit-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("migrations")).unwrap();
     let cfg = Config::parse(CONFIG).unwrap();
-    // git の外（または ls-files が失敗する場所）では Err。
+    // Outside git (or where ls-files fails), returns Err.
     let r = scan(&dir.join("does-not-exist-xyz"), &cfg);
     assert!(r.is_err());
     let _ = std::fs::remove_dir_all(&dir);

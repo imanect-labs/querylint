@@ -1,12 +1,12 @@
-//! 1 つの問い合わせ階層（SELECT・UPDATE・DELETE の 1 段）の参照と、列参照の解決。
+//! References in one query level (one level of SELECT, UPDATE, or DELETE), and column reference resolution.
 //!
-//! 「この参照（表の別名）はスコープ列が束縛済みの値に等しい行だけを返すか」を、等式の連言から
-//! 同値類（union-find）を作って判定する。束縛済みの値（[`Key::Anchor`]）は次のどれか:
+//! Whether "this reference (table alias) returns only rows whose scope column equals a bound value" is decided by building
+//! equivalence classes (union-find) from a conjunction of equalities. A bound value ([`Key::Anchor`]) is one of:
 //!
-//! - パラメータ（`$1`。キャストしてもよい）
-//! - 設定した関数（`anchor_functions`・引数なし）
-//! - 外側の階層で束縛済みと判定した列（相関サブクエリ）
-//! - 束縛済みの列だけを出力する派生表（サブクエリ・CTE）の列
+//! - A parameter (`$1`, possibly cast)
+//! - A configured function (`anchor_functions`, no arguments)
+//! - A column determined to be bound in an outer level (correlated subquery)
+//! - A column of a derived table (subquery, CTE) that outputs only bound columns
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -15,71 +15,71 @@ use serde_json::Value;
 use crate::ast::{self, field, int, list, node, node_of, svals};
 use crate::schema::{Schema, ScopeSpec};
 
-/// 派生表（サブクエリ・CTE・RETURNING）の出力列。
+/// An output column of a derived table (subquery, CTE, RETURNING).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OutCol {
     pub(crate) name: String,
-    /// この列の値が常に束縛済みの値に等しいか。
+    /// Whether this column's value always equals a bound value.
     pub(crate) anchored: bool,
 }
 
-/// 出力列の一覧。`None` は「分からない」（`*` を展開できない等）。
+/// List of output columns. `None` means "unknown" (e.g. `*` cannot be expanded).
 pub(crate) type OutCols = Option<Vec<OutCol>>;
 
-/// 参照の種類。
+/// Kind of reference.
 #[derive(Debug, Clone)]
 pub(crate) enum RelKind {
-    /// 実表（`public` スキーマか、スキーマ修飾なし）。
+    /// A base table (in the `public` schema, or unqualified).
     Base { table: String },
-    /// サブクエリ・CTE・関数・他スキーマの表など。列が分かるとは限らない。
+    /// Subqueries, CTEs, functions, tables in other schemas, etc. Columns are not necessarily known.
     Derived { cols: OutCols },
 }
 
-/// FROM に現れた 1 つの参照。
+/// A single reference appearing in FROM.
 #[derive(Debug, Clone)]
 pub(crate) struct Rel {
-    /// 参照名（別名があれば別名）。
+    /// Reference name (the alias, if any).
     pub(crate) name: String,
     pub(crate) kind: RelKind,
     pub(crate) location: Option<usize>,
 }
 
-/// 同値類のキー。
+/// Key of an equivalence class.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
     Anchor,
     Col(usize, String),
 }
 
-/// 検査の文脈（スキーマとスコープ）。
+/// Check context (schema and scope).
 pub(crate) struct Ctx<'a> {
     pub(crate) schema: &'a Schema,
     pub(crate) scope: &'a ScopeSpec,
 }
 
 impl<'a> Ctx<'a> {
-    /// 実表のスコープ列。
+    /// Scope column of a base table.
     pub(crate) fn scope_col(&self, table: &str) -> Option<&'a str> {
         self.schema.scope_column(table, self.scope)
     }
 
-    /// 実表のスコープ列の全部。
+    /// All scope columns of a base table.
     pub(crate) fn scope_cols(&self, table: &str) -> Vec<&'a str> {
         self.schema.scope_columns(table, self.scope)
     }
 }
 
-/// 1 つの問い合わせ階層。
+/// One query level.
 pub(crate) struct Level<'p> {
     pub(crate) rels: Vec<Rel>,
-    /// 参照ごとに、束縛済みのスコープ列（実表のスコープ表についてだけ意味を持つ）。スコープ列を 2 つ
-    /// 持つ表（`tenant_id` と `tenant_int`）で片方だけ束縛したとき、もう片方は束縛済みとみなさない
-    /// （2 列の一致を保証する制約が無いため）。
+    /// Bound scope columns per reference (meaningful only for scoped base tables). For a table with two scope columns
+    /// (`tenant_id` and `tenant_int`), binding only one of them does not make the other bound
+    /// (no constraint guarantees that the two columns match).
     pub(crate) anchored: Vec<Vec<String>>,
     pub(crate) parent: Option<&'p Level<'p>>,
-    /// INNER JOIN の USING で合流した列（修飾なしの参照が曖昧にならない）。
+    /// Columns merged by INNER JOIN USING (unqualified references to them are not ambiguous).
     pub(crate) using_cols: BTreeSet<String>,
-    /// JOIN ... USING がある（`*` の列順が表の列順と変わるので、`*` を展開しない）。
+    /// There is a JOIN ... USING (the column order of `*` differs from the table's, so `*` is not expanded).
     pub(crate) has_using: bool,
 }
 
@@ -100,7 +100,7 @@ impl<'p> Level<'p> {
         }
     }
 
-    /// 参照 `i` が列 `col` を持つか（分からなければ `None`）。
+    /// Whether reference `i` has column `col` (`None` if unknown).
     fn has_col(&self, i: usize, col: &str, ctx: &Ctx<'_>) -> Option<bool> {
         match &self.rels[i].kind {
             RelKind::Base { table } => ctx.schema.has_column(table, col),
@@ -127,14 +127,14 @@ impl<'p> Level<'p> {
             [i, ..] if self.using_cols.contains(col) => Found::Local(*i),
             [_, ..] => Found::Ambiguous,
             [] if (0..self.rels.len()).any(|i| self.has_col(i, col, ctx).is_none()) => {
-                // 列の分からない参照があり、そちらの列かもしれない（fail-closed）。
+                // There is a reference with unknown columns, and the column might belong to it (fail-closed).
                 Found::Ambiguous
             }
             [] => Found::Missing,
         }
     }
 
-    /// 参照 `i` の列 `col` が束縛済みか（この階層で判定済みの `anchored` を使う）。
+    /// Whether column `col` of reference `i` is bound (uses `anchored`, already decided for this level).
     pub(crate) fn col_anchored(&self, i: usize, col: &str, ctx: &Ctx<'_>) -> bool {
         match &self.rels[i].kind {
             RelKind::Base { table } => {
@@ -150,8 +150,8 @@ impl<'p> Level<'p> {
         }
     }
 
-    /// 列参照を解決する。この階層の列は [`Key::Col`]（束縛済みの派生列は `Anchor`）、外側の階層の列は
-    /// 束縛済みなら `Anchor`。解決できなければ `None`（条件として使わない＝fail-closed）。
+    /// Resolves a column reference. Columns of this level become [`Key::Col`] (bound derived columns become `Anchor`); columns of outer levels
+    /// become `Anchor` if bound. `None` if it cannot be resolved (not used as a condition, i.e. fail-closed).
     fn resolve(&self, qual: Option<&str>, col: &str, ctx: &Ctx<'_>) -> Option<Key> {
         match self.find(qual, col, ctx) {
             Found::Local(i) => Some(match &self.rels[i].kind {
@@ -175,13 +175,13 @@ impl<'p> Level<'p> {
         }
     }
 
-    /// 式を同値類のキーにする（パラメータ・束縛関数・列参照だけ）。
+    /// Turns an expression into an equivalence-class key (parameters, anchor functions, and column references only).
     pub(crate) fn term(&self, expr: &Value, ctx: &Ctx<'_>) -> Option<Key> {
         let (kind, body) = node(expr)?;
         match kind {
             "ParamRef" => Some(Key::Anchor),
-            // キャストは束縛済みの値（`$1::uuid`）の側だけ剥がす。列側のキャスト（`tenant_id::varchar(1)`）は
-            // 値を丸めて複数スコープに一致し得るので、条件とみなさない。
+            // Casts are stripped only on the bound-value side (`$1::uuid`). A cast on the column side (`tenant_id::varchar(1)`)
+            // can truncate the value and match multiple scopes, so it is not treated as a condition.
             "TypeCast" | "CollateClause" => {
                 is_bound_value(field(body, "arg")?, ctx).then_some(Key::Anchor)
             }
@@ -203,7 +203,7 @@ impl<'p> Level<'p> {
         }
     }
 
-    /// キーが束縛済みか。
+    /// Whether the key is bound.
     pub(crate) fn key_anchored(&self, key: &Key, ctx: &Ctx<'_>) -> bool {
         match key {
             Key::Anchor => true,
@@ -211,7 +211,7 @@ impl<'p> Level<'p> {
         }
     }
 
-    /// 連言の 1 項が作る等式（`a = b`・`a IS NOT DISTINCT FROM b`・行の等式）。
+    /// Equalities produced by one conjunct (`a = b`, `a IS NOT DISTINCT FROM b`, row equality).
     pub(crate) fn equalities(&self, conj: &Value, ctx: &Ctx<'_>) -> Vec<(Key, Key)> {
         let Some(aexpr) = node_of(conj, "AExpr") else {
             return Vec::new();
@@ -245,7 +245,7 @@ impl<'p> Level<'p> {
         }
     }
 
-    /// 修飾なしの列 `col` を、参照の部分集合 `among` の中で一意に解決する（USING 用）。
+    /// Resolves the unqualified column `col` uniquely among the subset `among` of references (for USING).
     pub(crate) fn resolve_among(&self, among: &[usize], col: &str, ctx: &Ctx<'_>) -> Option<Key> {
         let hits: Vec<usize> = among
             .iter()
@@ -264,7 +264,7 @@ impl<'p> Level<'p> {
     }
 }
 
-/// パラメータ・束縛関数（と、そのキャスト）か。列（外側の階層の列を含む）は含めない。
+/// Whether it is a parameter or an anchor function (or a cast of one). Columns (including those of outer levels) are excluded.
 fn is_bound_value(expr: &Value, ctx: &Ctx<'_>) -> bool {
     match node(expr) {
         Some(("ParamRef", _)) => true,
@@ -281,7 +281,7 @@ fn is_bound_value(expr: &Value, ctx: &Ctx<'_>) -> bool {
     }
 }
 
-/// `AND` で結んだ項に分ける（`OR`・`NOT` の下は 1 項のまま＝等式として使わない）。
+/// Splits into terms joined by `AND` (anything under `OR` or `NOT` stays one term, i.e. is not used as an equality).
 pub(crate) fn conjuncts(expr: Option<&Value>) -> Vec<&Value> {
     let mut out = Vec::new();
     let mut stack: Vec<&Value> = expr.into_iter().collect();
@@ -296,7 +296,7 @@ pub(crate) fn conjuncts(expr: Option<&Value>) -> Vec<&Value> {
     out
 }
 
-/// 素朴な union-find。
+/// A naive union-find.
 #[derive(Default)]
 pub(crate) struct UnionFind {
     parent: HashMap<Key, Key>,

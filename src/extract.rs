@@ -1,15 +1,15 @@
-//! Rust ソースから、sqlx に渡した SQL を取り出す。
+//! Extracts the SQL passed to sqlx from Rust source.
 //!
-//! 対象は `sqlx::query` 系の関数（[`SINKS`]）の第 1 引数。`sqlx::` で修飾した呼び出しと、
-//! `use sqlx::{query, ...}` で取り込んだ名前の呼び出しを見る。第 1 引数が次のどれかなら SQL を復元する:
+//! Targets the first argument of `sqlx::query`-family functions ([`SINKS`]). Looks at calls qualified with `sqlx::` and
+//! calls to names imported with `use sqlx::{query, ...}`. The SQL is recovered if the first argument is one of:
 //!
-//! - 文字列リテラル（`"..."`・`r#"..."#`）
-//! - `concat!` に文字列リテラルだけを並べたもの
-//! - 同じファイルの `const X: &str = <上のどれか>` を指す名前
+//! - A string literal (`"..."`, `r#"..."#`)
+//! - `concat!` of string literals only
+//! - A name referring to `const X: &str = <one of the above>` in the same file
 //!
-//! それ以外（`&format!(...)`・変数・`QueryBuilder`）は**動的**として位置だけ返す（静的には検査できない）。
-//! `#[cfg(test)]` の中と `#[test]` 関数は飛ばす。マクロ呼び出しの引数の中（`tokio::join!(...)` 等）は
-//! syn が式として読めないため見えない。
+//! Anything else (`&format!(...)`, variables, `QueryBuilder`) is returned as **dynamic**, with only its location (it cannot be checked statically).
+//! Code inside `#[cfg(test)]` and `#[test]` functions is skipped. Calls inside macro arguments (`tokio::join!(...)`, etc.)
+//! are not visible because syn cannot parse them as expressions.
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,7 +18,7 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{Attribute, Expr, Lit, Token};
 
-/// SQL を受け取る sqlx の関数名。
+/// Names of sqlx functions that take SQL.
 pub const SINKS: &[&str] = &[
     "query",
     "query_as",
@@ -28,29 +28,29 @@ pub const SINKS: &[&str] = &[
     "query_scalar_with",
 ];
 
-/// 取り出した SQL 1 本。
+/// A single extracted SQL statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlSite {
-    /// 呼び出し（関数名）の行（1 始まり）。
+    /// Line of the call (function name), 1-based.
     pub call_line: usize,
-    /// SQL のリテラルが始まる行（1 始まり）。`const` を指すときは `const` の行。
+    /// Line where the SQL literal starts, 1-based. When it refers to a `const`, the line of the `const`.
     pub sql_line: usize,
-    /// `const` を指しているか（`sql_line` は呼び出しから離れた定義の行）。
+    /// Whether it refers to a `const` (`sql_line` is then a definition line away from the call).
     pub via_const: bool,
     pub sql: String,
 }
 
-/// 1 ファイル分の結果。
+/// Result for one file.
 #[derive(Debug, Default, Clone)]
 pub struct Extracted {
     pub sites: Vec<SqlSite>,
-    /// 動的に組み立てた SQL を渡している呼び出しの行。
+    /// Lines of calls that pass dynamically built SQL.
     pub dynamic: Vec<usize>,
 }
 
-/// ソースから SQL を取り出す。
+/// Extracts SQL from source.
 pub fn extract(src: &str) -> Result<Extracted, String> {
-    let file = syn::parse_file(src).map_err(|e| format!("Rust ソースを読めない: {e}"))?;
+    let file = syn::parse_file(src).map_err(|e| e.to_string())?;
     let mut pre = Prepass::default();
     pre.visit_file(&file);
     let mut v = Calls {
@@ -76,16 +76,16 @@ fn is_test_attr(attrs: &[Attribute]) -> bool {
     })
 }
 
-/// 1 周目: `use sqlx::...` で取り込んだ名前を集める。
+/// First pass: collects names imported with `use sqlx::...`.
 #[derive(Default)]
 struct Prepass {
     imported: HashSet<String>,
 }
 
-/// 名前 → （SQL, 定義の行）。SQL を復元できない定義も `None` で持つ（外側の同名の定義を隠すため）。
+/// Name → (SQL, definition line). Definitions whose SQL cannot be recovered are kept as `None` (to shadow outer definitions of the same name).
 type Consts = HashMap<String, Option<(String, usize)>>;
 
-/// 並んだ項目（ファイル・モジュール・ブロック）の中の `const` の SQL。テスト用のものは含めない。
+/// SQL of the `const` items in a sequence of items (file, module, block). Test-only items are excluded.
 fn consts_of<'a>(items: impl Iterator<Item = &'a syn::Item>) -> Consts {
     items
         .filter_map(|it| match it {
@@ -121,7 +121,7 @@ fn collect_use(tree: &syn::UseTree, under_sqlx: bool, out: &mut HashSet<String>)
     }
 }
 
-/// 式がリテラル（か、その `concat!`・見えている `const`）なら SQL と開始行。`scopes` は内側が後ろ。
+/// If the expression is a literal (or a `concat!` of them, or a visible `const`), the SQL and its starting line. In `scopes`, inner scopes come last.
 fn literal_sql(e: &Expr, scopes: &[Consts]) -> Option<(String, usize)> {
     match e {
         Expr::Lit(l) => match &l.lit {
@@ -143,8 +143,8 @@ fn literal_sql(e: &Expr, scopes: &[Consts]) -> Option<(String, usize)> {
             Some((sql, m.span().start().line))
         }
         Expr::Path(p) => {
-            // 同じ名前は内側の定義が優先（Rust の名前解決と同じ）。内側の定義を復元できなければ、
-            // 外側の別の SQL に落ちずに「分からない」（動的）にする。
+            // For the same name, the inner definition wins (as in Rust name resolution). If the inner definition cannot be recovered,
+            // treat it as unknown (dynamic) instead of falling back to a different outer SQL.
             let id = p.path.get_ident()?.to_string();
             scopes
                 .iter()
@@ -157,9 +157,9 @@ fn literal_sql(e: &Expr, scopes: &[Consts]) -> Option<(String, usize)> {
     }
 }
 
-/// 2 周目: sqlx の呼び出しを集める。
+/// Second pass: collects sqlx calls.
 struct Calls {
-    /// 見えている `const`（ファイル → モジュール → ブロックの順に積む）。
+    /// Visible `const`s (stacked in file → module → block order).
     scopes: Vec<Consts>,
     imported: HashSet<String>,
     out: Extracted,
@@ -169,7 +169,7 @@ impl Calls {
     fn is_sink(&self, path: &syn::Path) -> bool {
         let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
         match segs.as_slice() {
-            // `use sqlx::query as q` のような別名もここで拾う（imported は取り込んだ後の名前）。
+            // Aliases like `use sqlx::query as q` are picked up here too (`imported` holds the names after import).
             [only] => self.imported.contains(only),
             [.., last] => SINKS.contains(&last.as_str()) && segs.iter().any(|s| s == "sqlx"),
             [] => false,
@@ -237,8 +237,8 @@ impl<'ast> Visit<'ast> for Calls {
     }
 }
 
-/// ソースの行コメント（`//` から行末まで）を、行番号（1 始まり）ごとに返す。文字列リテラル・文字リテラル・
-/// ブロックコメントの中の `//` は数えない（注記を文字列に書いて検査を外せないようにする）。
+/// Returns the source's line comments (from `//` to end of line), keyed by line number (1-based). `//` inside string literals, char literals,
+/// and block comments is not counted (so a check cannot be disabled by writing an annotation inside a string).
 pub fn line_comments(src: &str) -> HashMap<usize, String> {
     let cs: Vec<char> = src.chars().collect();
     let n = cs.len();
@@ -275,7 +275,7 @@ pub fn line_comments(src: &str) -> HashMap<usize, String> {
                 }
             }
         } else if c == 'r' && !ident(i) && matches!(next, Some('"' | '#')) {
-            // 生文字列 r"..." / r#"..."#（br"..." の b は識別子文字なので、r の前が b でも通す）。
+            // Raw strings r"..." / r#"..."# (the b in br"..." is an identifier character, so r preceded by b is allowed).
             let mut j = i + 1;
             let mut hashes = 0;
             while cs.get(j) == Some(&'#') {
@@ -309,7 +309,7 @@ pub fn line_comments(src: &str) -> HashMap<usize, String> {
             }
             i += 1;
         } else if c == '\'' {
-            // 文字リテラル（'x'・'\''）とライフタイム（'a）を分ける。
+            // Distinguish char literals ('x', '\'') from lifetimes ('a).
             if next == Some('\\') {
                 i += 2;
                 while i < n && cs[i] != '\'' {
@@ -328,8 +328,8 @@ pub fn line_comments(src: &str) -> HashMap<usize, String> {
     out
 }
 
-/// `// querylint: allow(<rule>[, <rule>...]) <reason>` なら、外す規則（規則 ID かパック名）の一覧。
-/// 理由が空なら `None`（理由は必須）。
+/// For `// querylint: allow(<rule>[, <rule>...]) <reason>`, the list of rules to suppress (rule IDs or pack names).
+/// `None` if the reason is empty (a reason is required).
 pub fn querylint_allow(comment: &str) -> Option<Vec<String>> {
     let comment = &comment[comment.find("//")?..];
     let rest = &comment[comment.find("querylint")? + "querylint".len()..];
@@ -345,7 +345,7 @@ pub fn querylint_allow(comment: &str) -> Option<Vec<String>> {
     (!rules.is_empty() && !reason.is_empty()).then_some(rules)
 }
 
-/// 行に `// <marker>: allow(<理由>)` があれば理由（空でないもの）。
+/// If the line has `// <marker>: allow(<reason>)`, the reason (non-empty).
 pub fn allow_reason<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
     let comment = &line[line.find("//")?..];
     let rest = &comment[comment.find(marker)? + marker.len()..];
@@ -479,8 +479,8 @@ fn f() {
     fn allow_reason_requires_comment_and_reason() {
         let m = "tenant-sql";
         assert_eq!(
-            allow_reason("  // tenant-sql: allow(横断 GC)", m),
-            Some("横断 GC")
+            allow_reason("  // tenant-sql: allow(cross-tenant GC)", m),
+            Some("cross-tenant GC")
         );
         assert_eq!(allow_reason("x // tenant-sql:allow( r )", m), Some("r"));
         assert_eq!(allow_reason("// tenant-sql: allow()", m), None);

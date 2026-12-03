@@ -1,22 +1,22 @@
-//! SQL 1 本を検査する（スコープの規則・`scope/*`）。
+//! Checks a single SQL statement (scope rules, `scope/*`).
 //!
-//! | 規則 | 内容 |
+//! | Rule | Description |
 //! |---|---|
-//! | `scope/unsupported` | 解析できない位置・構文でスコープ表を参照している（fail-closed）／SQL を読めない |
-//! | `scope/missing-predicate` | スコープ表の参照（FROM・JOIN・CTE・サブクエリ、SELECT・UPDATE・DELETE）に、スコープ列が束縛済みの値に等しいという条件が無い |
-//! | `scope/insert-unbound` | スコープ表への INSERT が、スコープ列に束縛済みの値を入れていない |
-//! | `scope/column-write` | スコープ列を書き換えている（UPDATE の SET・ON CONFLICT DO UPDATE の SET） |
-//! | `scope/conflict-target` | ON CONFLICT DO UPDATE の衝突対象にスコープ列が無い（別スコープの行を更新し得る） |
-//! | `scope/truncate` | スコープ表の TRUNCATE |
+//! | `scope/unsupported` | References a scoped table at a position or with syntax that cannot be analyzed (fail-closed) / SQL cannot be parsed |
+//! | `scope/missing-predicate` | A reference to a scoped table (FROM, JOIN, CTE, subquery; SELECT, UPDATE, DELETE) has no condition that its scope column equals a bound value |
+//! | `scope/insert-unbound` | An INSERT into a scoped table does not put a bound value in the scope column |
+//! | `scope/column-write` | Rewrites a scope column (SET of UPDATE, SET of ON CONFLICT DO UPDATE) |
+//! | `scope/conflict-target` | The conflict target of ON CONFLICT DO UPDATE lacks the scope column (may update rows of another scope) |
+//! | `scope/truncate` | TRUNCATE of a scoped table |
 //!
-//! `scope/missing-predicate` の「条件」は、トップレベルの `AND` の項にある等式だけ（`OR`・`NOT` の下、`!=`・`IS NOT NULL`・
-//! `= ANY(...)` は条件とみなさない）。JOIN の等式による伝播（`o.tenant_id = u.tenant_id AND
-//! u.tenant_id = $1`）と、相関サブクエリの外側の列（`EXISTS (... WHERE x.tenant_id = o.tenant_id)`）は
-//! 認める。外部結合では ON の条件が効く側（LEFT JOIN の右側）にだけその ON を使う。サブクエリ・CTE は
-//! それぞれ独立に判定する。
+//! A "condition" for `scope/missing-predicate` is only an equality among the top-level `AND` terms (anything under `OR` or `NOT`, `!=`, `IS NOT NULL`,
+//! and `= ANY(...)` are not conditions). Propagation through JOIN equalities (`o.tenant_id = u.tenant_id AND
+//! u.tenant_id = $1`) and outer columns in correlated subqueries (`EXISTS (... WHERE x.tenant_id = o.tenant_id)`) are
+//! accepted. In outer joins, an ON condition is used only for the side it constrains (the right side of a LEFT JOIN). Subqueries and CTEs are
+//! each checked independently.
 //!
-//! 静的に分かるのは「条件がある」までで、`$1` に何を束縛したかは見ない（それは実行時の層＝RLS・
-//! テナント文脈付き実行器が担う）。
+//! Statically we can only tell that "a condition exists"; what is bound to `$1` is not examined (that is the job of the runtime layer, i.e. RLS and
+//! the tenant-context-aware executor).
 
 mod level;
 mod stmt;
@@ -31,27 +31,27 @@ use crate::rules::Rule;
 use crate::schema::{relname, Schema, ScopeSpec};
 use level::Ctx;
 
-/// 指摘 1 件。
+/// A single finding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub rule: Rule,
-    /// スコープ名（スコープに属さない規則・SQL を読めないときは空）。
+    /// Scope name (empty for rules not tied to a scope, or when the SQL cannot be parsed).
     pub scope: String,
-    /// 対象の表（分からなければ空）。
+    /// Target table (empty if unknown).
     pub table: String,
-    /// SQL 中のバイト位置。
+    /// Byte offset within the SQL.
     pub location: Option<usize>,
     pub msg: Msg,
 }
 
 impl Finding {
-    /// 指摘の文言。
+    /// Message text of the finding.
     pub fn message(&self, lang: Lang) -> String {
         self.msg.render(lang)
     }
 }
 
-/// SQL を検査する。`scopes` のそれぞれについて独立に判定する。
+/// Checks SQL. Each of the `scopes` is checked independently.
 pub fn check(sql: &str, schema: &Schema, scopes: &[ScopeSpec]) -> Vec<Finding> {
     let tree = match pg_query::parse(sql)
         .map_err(|e| e.to_string())
@@ -89,7 +89,7 @@ pub fn check(sql: &str, schema: &Schema, scopes: &[ScopeSpec]) -> Vec<Finding> {
 pub(crate) struct Analyzer<'a> {
     ctx: Ctx<'a>,
     findings: Vec<Finding>,
-    /// 解析した `RangeVar`（構文木の中の位置で識別する）。
+    /// `RangeVar`s that were analyzed (identified by their location in the syntax tree).
     visited: HashSet<usize>,
 }
 
@@ -108,7 +108,7 @@ impl Analyzer<'_> {
         self.visited.insert(std::ptr::from_ref(rangevar) as usize);
     }
 
-    /// 解析の途中で触れなかったスコープ表の参照を S0 で報告する（未対応の文・位置）。
+    /// Reports as S0 any scoped-table references not touched during analysis (unsupported statements or positions).
     fn completeness(&mut self, tree: &Value) {
         let mut all = Vec::new();
         collect_rangevars(tree, &mut all);
@@ -132,7 +132,7 @@ impl Analyzer<'_> {
     }
 }
 
-/// 構文木の中の `RangeVar`（`relname` を持つオブジェクト）を全部集める。
+/// Collects every `RangeVar` (object with `relname`) in the syntax tree.
 fn collect_rangevars<'v>(v: &'v Value, out: &mut Vec<&'v Value>) {
     match v {
         Value::Object(m) => {

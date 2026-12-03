@@ -1,8 +1,8 @@
-//! 表と列の一覧（スキーマ）と、スコープの定義。
+//! The list of tables and columns (the schema), and scope definitions.
 //!
-//! スキーマは migration（DDL）を pg_query で読み、順に適用して求める（`CREATE TABLE`・`ADD COLUMN`・
-//! `DROP COLUMN`・列名/表名の変更・`DROP TABLE`・`PARTITION OF`・`LIKE`）。手で表を列挙しないので、
-//! 新しい表は自動で検査対象に入る。`DO $$ … $$` の中の動的 DDL は読めない（必要なら設定で補う）。
+//! The schema is derived by parsing migrations (DDL) with pg_query and applying them in order (`CREATE TABLE`, `ADD COLUMN`,
+//! `DROP COLUMN`, column/table renames, `DROP TABLE`, `PARTITION OF`, `LIKE`). Tables are not listed by hand, so
+//! new tables are checked automatically. Dynamic DDL inside `DO $$ … $$` cannot be read (supplement it via config if needed).
 
 use std::collections::BTreeMap;
 
@@ -11,32 +11,32 @@ use serde_json::Value;
 use crate::ast::{self, field, int, list, node, node_of, sval, text};
 use crate::message::Warning;
 
-/// スコープ（行の帰属先）の定義。例: tenant（`tenant_id` か `tenant_int`）・org（`org`）。
+/// Definition of a scope (what a row belongs to). Examples: tenant (`tenant_id` or `tenant_int`), org (`org`).
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ScopeSpec {
-    /// 報告に出す名前（`tenant` 等）。
+    /// Name shown in reports (`tenant`, etc.).
     pub name: String,
-    /// この列を持つ表がスコープ表になる。複数あれば、表が持つ最初の列をその表のスコープ列とする。
+    /// Tables with any of these columns become scoped tables. If several apply, the first one the table has is its scope column.
     pub columns: Vec<String>,
-    /// 引数なしで呼ぶとスコープの値を返す関数（例 `current_tenant`）。パラメータと同じく「束縛済みの値」と
-    /// みなす。
+    /// Functions that return the scope value when called with no arguments (e.g. `current_tenant`). Like parameters, they are treated
+    /// as a "bound value".
     #[serde(default)]
     pub anchor_functions: Vec<String>,
-    /// 例外注記の名前。`// <marker>: allow(<理由>)` で、その SQL のこのスコープの指摘を外す。
+    /// Name of the exception annotation. `// <marker>: allow(<reason>)` suppresses this scope's findings for that SQL.
     pub allow_marker: String,
-    /// スコープ列を持っていても対象外にする表（表名 → 理由）。
+    /// Tables excluded even if they have a scope column (table name → reason).
     #[serde(default)]
     pub exclude_tables: BTreeMap<String, String>,
 }
 
-/// 表名（小文字）→ 列名（小文字・定義順）。
+/// Table name (lowercase) → column names (lowercase, in definition order).
 #[derive(Debug, Clone, Default)]
 pub struct Schema {
     tables: BTreeMap<String, Vec<String>>,
 }
 
 impl Schema {
-    /// 表を足す（テスト・設定での補完用）。
+    /// Adds a table (for supplementing in tests and config).
     pub fn add_table<I, S>(&mut self, table: &str, columns: I)
     where
         I: IntoIterator<Item = S>,
@@ -49,25 +49,25 @@ impl Schema {
         self.tables.insert(table.to_lowercase(), cols);
     }
 
-    /// 表が既知なら、その列を持つか。未知の表は `None`。
+    /// If the table is known, whether it has the column. `None` for unknown tables.
     pub fn has_column(&self, table: &str, column: &str) -> Option<bool> {
         self.tables
             .get(table)
             .map(|cols| cols.iter().any(|c| c == column))
     }
 
-    /// 表の列（既知の表のみ・定義順）。
+    /// Columns of the table (known tables only, in definition order).
     pub fn columns(&self, table: &str) -> Option<&[String]> {
         self.tables.get(table).map(Vec::as_slice)
     }
 
-    /// 表がスコープ表なら、その代表のスコープ列（設定で先に書いた列）。
+    /// If the table is a scoped table, its primary scope column (the one listed first in the config).
     pub fn scope_column<'a>(&self, table: &str, scope: &'a ScopeSpec) -> Option<&'a str> {
         self.scope_columns(table, scope).into_iter().next()
     }
 
-    /// 表が持つスコープ列の全部（例: `tenant_id` と `tenant_int` の両方を持つ表）。どれか 1 つが
-    /// 束縛済みならその参照はスコープに閉じる。
+    /// All scope columns the table has (e.g. a table with both `tenant_id` and `tenant_int`). If any one of them
+    /// is bound, the reference is confined to the scope.
     pub fn scope_columns<'a>(&self, table: &str, scope: &'a ScopeSpec) -> Vec<&'a str> {
         if scope.exclude_tables.contains_key(table) {
             return Vec::new();
@@ -83,7 +83,7 @@ impl Schema {
             .collect()
     }
 
-    /// スコープ表の一覧。
+    /// List of scoped tables.
     pub fn scoped_tables(&self, scope: &ScopeSpec) -> Vec<&str> {
         self.tables
             .keys()
@@ -92,21 +92,21 @@ impl Schema {
             .collect()
     }
 
-    /// 表の数。
+    /// Number of tables.
     pub fn len(&self) -> usize {
         self.tables.len()
     }
 
-    /// 表が 1 つも無いか。
+    /// Whether there are no tables.
     pub fn is_empty(&self) -> bool {
         self.tables.is_empty()
     }
 
-    /// DDL（1 ファイル分）を適用する。読めない文は `warnings` に積んで飛ばす。
+    /// Applies DDL (one file). Unparsable statements are pushed to `warnings` and skipped.
     pub fn apply_ddl(&mut self, sql: &str, warnings: &mut Vec<Warning>) {
         let stmts = match pg_query::parse(sql) {
             Ok(r) => vec![r],
-            // ファイル全体が読めなければ文ごとに分けて、読める文だけ適用する。
+            // If the whole file cannot be parsed, split it into statements and apply only the parsable ones.
             Err(e) => pg_query::split_with_scanner(sql)
                 .unwrap_or_else(|_| {
                     warnings.push(Warning::DdlUnsplittable {
@@ -167,7 +167,7 @@ impl Schema {
             return;
         };
         let mut cols: Vec<String> = Vec::new();
-        // PARTITION OF / INHERITS は親の列を引き継ぐ。
+        // PARTITION OF / INHERITS inherit the parent's columns.
         for parent in list(body, "inh_relations") {
             if let Some(p) = node_of(parent, "RangeVar").map(relname) {
                 for c in self.tables.get(&p).cloned().unwrap_or_default() {
@@ -252,7 +252,7 @@ fn push_unique(cols: &mut Vec<String>, col: String) {
     }
 }
 
-/// `RangeVar` の表名（小文字）。スキーマ修飾は落とす（`public.t` → `t`）。
+/// Table name of a `RangeVar` (lowercase). The schema qualifier is dropped (`public.t` → `t`).
 pub(crate) fn relname(rv: &Value) -> String {
     text(rv, "relname").to_lowercase()
 }
@@ -331,7 +331,7 @@ mod tests {
     fn excluded_table_is_not_scoped() {
         let s = schema("CREATE TABLE a (tenant_id text);");
         let mut sc = scope(&["tenant_id"]);
-        sc.exclude_tables.insert("a".into(), "理由".into());
+        sc.exclude_tables.insert("a".into(), "reason".into());
         assert_eq!(s.scoped_tables(&sc), Vec::<&str>::new());
         assert_eq!(s.len(), 1);
         assert!(!s.is_empty());

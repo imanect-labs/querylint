@@ -1,4 +1,4 @@
-//! 判定エンジン（`check`）の振る舞い。表は users / orders（tenant_id・org あり）と countries（グローバル）。
+//! Behavior of the decision engine (`check`). Tables are users / orders (with tenant_id and org) and countries (global).
 
 use std::collections::BTreeMap;
 
@@ -23,7 +23,7 @@ fn schema() -> Schema {
     s
 }
 
-/// tenant スコープだけで検査し、（規則, 表）の一覧を返す。
+/// Checks with the tenant scope only and returns the list of (rule, table).
 fn tenant(sql: &str) -> Vec<(Rule, String)> {
     let s = schema();
     check(sql, &s, &[scope("tenant", &["tenant_id"])])
@@ -33,14 +33,14 @@ fn tenant(sql: &str) -> Vec<(Rule, String)> {
 }
 
 fn ok(sql: &str) {
-    assert_eq!(tenant(sql), vec![], "許可されるべき: {sql}");
+    assert_eq!(tenant(sql), vec![], "should be allowed: {sql}");
 }
 
 fn ng(sql: &str, rule: Rule, table: &str) {
     let got = tenant(sql);
     assert!(
         got.iter().any(|(r, t)| *r == rule && t == table),
-        "{rule:?} `{table}` を指摘すべき: {sql}\n得たもの: {got:?}"
+        "should report {rule:?} `{table}`: {sql}\ngot: {got:?}"
     );
 }
 
@@ -114,7 +114,7 @@ fn join_propagation() {
     ok("SELECT 1 FROM users u, orders o WHERE o.tenant_id = u.tenant_id AND u.tenant_id = $1");
     ok("SELECT 1 FROM users u JOIN orders o USING (tenant_id) WHERE u.tenant_id = $1");
     ok("SELECT 1 FROM users u JOIN orders o USING (tenant_id) WHERE tenant_id = $1");
-    // 外部結合: ON の条件は LEFT JOIN の右側にだけ効く。
+    // Outer join: the ON condition applies only to the right side of a LEFT JOIN.
     ok("SELECT 1 FROM users u LEFT JOIN orders o ON o.user_id = u.id AND o.tenant_id = $1 WHERE u.tenant_id = $1");
     ng(
         "SELECT 1 FROM users u LEFT JOIN orders o ON o.user_id = u.id AND u.tenant_id = $1 AND o.tenant_id = $1",
@@ -135,33 +135,33 @@ fn join_propagation() {
 
 #[test]
 fn ambiguous_or_unknown_columns_fail_closed() {
-    // 修飾なしの tenant_id が 2 表にあると曖昧（PostgreSQL もエラー）＝条件とみなさない。
+    // An unqualified tenant_id present in two tables is ambiguous (PostgreSQL errors too), so it is not a condition.
     ng(
         "SELECT 1 FROM users, orders WHERE tenant_id = $1",
         Rule::ScopeMissingPredicate,
         "users",
     );
-    // 列の分からない参照（関数）があると、修飾なしの列がどちらのものか言えない。
+    // With a reference whose columns are unknown (a function), we cannot tell which table an unqualified column belongs to.
     ok("SELECT 1 FROM users u, unnest($2::text[]) AS x(id) WHERE u.tenant_id = $1 AND u.id = x.id");
 }
 
 #[test]
 fn subqueries_are_judged_independently() {
-    // 外側の条件はサブクエリの中の表を守らない。
+    // Conditions outside do not protect tables inside a subquery.
     ng(
         "SELECT id FROM users WHERE tenant_id = $1 AND id IN (SELECT user_id FROM orders)",
         Rule::ScopeMissingPredicate,
         "orders",
     );
-    // 相関: 外側の束縛済みの列に等しければよい。
+    // Correlated: being equal to a bound outer column is enough.
     ok("SELECT id FROM users u WHERE u.tenant_id = $1 AND EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.tenant_id = u.tenant_id)");
-    // 外側が束縛されていなければ相関でも駄目。
+    // Correlation does not help if the outer side is not bound.
     ng(
         "SELECT id FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.tenant_id = u.tenant_id)",
         Rule::ScopeMissingPredicate,
         "orders",
     );
-    // FROM のサブクエリ。束縛済みの列だけを出す派生表に等しければよい。
+    // Subquery in FROM. Being equal to a derived table that outputs only bound columns is enough.
     ok("SELECT 1 FROM (SELECT id, tenant_id FROM users WHERE tenant_id = $1) d JOIN orders o ON o.user_id = d.id AND o.tenant_id = d.tenant_id");
     ok("SELECT 1 FROM (SELECT * FROM users WHERE tenant_id = $1) d JOIN orders o ON o.tenant_id = d.tenant_id");
     ng(
@@ -169,7 +169,7 @@ fn subqueries_are_judged_independently() {
         Rule::ScopeMissingPredicate,
         "users",
     );
-    // スカラサブクエリ・ターゲットリストの中。
+    // Scalar subqueries, inside the target list.
     ng(
         "SELECT (SELECT count(*) FROM orders) FROM users WHERE tenant_id = $1",
         Rule::ScopeMissingPredicate,
@@ -239,9 +239,9 @@ fn ctes() {
         Rule::ScopeMissingPredicate,
         "users",
     );
-    // 列名の付け替え。
+    // Renaming columns.
     ok("WITH x(t) AS (SELECT tenant_id FROM users WHERE tenant_id = $1) SELECT 1 FROM orders o, x WHERE o.tenant_id = x.t");
-    // 非再帰 CTE の中の同名の参照は実表を指す。
+    // A same-named reference inside a non-recursive CTE refers to the base table.
     ng(
         "WITH users AS (SELECT * FROM users) SELECT 1 FROM users",
         Rule::ScopeMissingPredicate,
@@ -302,7 +302,7 @@ fn insert_rules() {
         Rule::ScopeInsertUnbound,
         "users",
     );
-    // INSERT ... SELECT: 入れる値が束縛済みの列か。読む側の参照も判定する。
+    // INSERT ... SELECT: whether the inserted values are bound columns. References on the reading side are also checked.
     ok("INSERT INTO orders (id, tenant_id, user_id) SELECT $3, u.tenant_id, u.id FROM users u WHERE u.tenant_id = $1");
     ok("INSERT INTO orders (id, tenant_id) SELECT $3, $1 FROM countries");
     ng(
@@ -370,7 +370,7 @@ fn update_and_delete_rules() {
     );
     ng("DELETE FROM users", Rule::ScopeMissingPredicate, "users");
     ok("DELETE FROM orders o USING users u WHERE o.user_id = u.id AND u.tenant_id = $1 AND o.tenant_id = $1");
-    // UPDATE の SET の中のサブクエリ。
+    // Subquery inside UPDATE's SET.
     ng(
         "UPDATE users SET name = (SELECT max(id) FROM orders) WHERE tenant_id = $1",
         Rule::ScopeMissingPredicate,
@@ -452,11 +452,11 @@ fn findings_carry_locations() {
     assert_eq!(f[0].location, sql.find("users"));
 }
 
-// ---- 独立レビューで見つかった見逃し（回帰テスト） ----
+// ---- Misses found by independent review (regression tests) ----
 
 #[test]
 fn column_side_cast_is_not_a_condition() {
-    // 情報が落ちるキャスト（先頭 1 文字・真偽値）は複数テナントに一致し得る。列側のキャストは認めない。
+    // Lossy casts (first character, boolean) can match multiple tenants. Casts on the column side are not accepted.
     ng(
         "SELECT id FROM users WHERE tenant_id::varchar(1) = $1",
         Rule::ScopeMissingPredicate,
@@ -467,7 +467,7 @@ fn column_side_cast_is_not_a_condition() {
         Rule::ScopeMissingPredicate,
         "orders",
     );
-    // パラメータ側のキャストは従来どおり認める。
+    // Casts on the parameter side are accepted as before.
     ok("SELECT id FROM users WHERE tenant_id = $1::text");
 }
 
@@ -482,7 +482,7 @@ fn do_blocks_fail_closed() {
 
 #[test]
 fn second_scope_column_is_not_implied() {
-    // tenant_int だけで絞った参照の tenant_id は束縛済みではない（2 列の一致を保証する制約が無い）。
+    // A reference filtered only by tenant_int does not have tenant_id bound (no constraint guarantees the two columns match).
     let mut s = Schema::default();
     s.add_table("dt", ["tenant_id", "tenant_int", "id"]);
     s.add_table("secrets", ["tenant_id", "body"]);
@@ -493,9 +493,9 @@ fn second_scope_column_is_not_implied() {
         "INSERT INTO secrets (tenant_id, body) SELECT tenant_id, 'x' FROM dt WHERE tenant_int = $1",
     ] {
         let f = check(sql, &s, &sc);
-        assert!(f.iter().any(|x| x.table == "secrets"), "secrets を指摘すべき: {sql}\n{f:?}");
+        assert!(f.iter().any(|x| x.table == "secrets"), "should report secrets: {sql}\n{f:?}");
     }
-    // 同じ列で伝播させれば通る。
+    // Propagating through the same column passes.
     assert_eq!(check(
         "SELECT * FROM dt d WHERE d.tenant_id = $1 AND EXISTS (SELECT 1 FROM secrets s WHERE s.tenant_id = d.tenant_id)",
         &s,
@@ -505,7 +505,7 @@ fn second_scope_column_is_not_implied() {
 
 #[test]
 fn star_with_using_is_unknown() {
-    // USING の合流列は * の先頭に来るので、表の列順で並べると位置がずれる（分からない扱いにする）。
+    // USING's merged columns come first in *, so ordering by table column order would misplace them (treated as unknown).
     ng(
         "INSERT INTO orders (id, tenant_id, org, user_id, amount) SELECT * FROM users u JOIN countries c USING (name) WHERE u.tenant_id = $1",
         Rule::ScopeInsertUnbound,
@@ -515,7 +515,7 @@ fn star_with_using_is_unknown() {
 
 #[test]
 fn base_table_column_aliases_fail_closed() {
-    // 実表の列エイリアスは列の対応を変える（p.tenant_id が別の列を指し得る）ので解析しない。
+    // A column alias on a base table changes the column mapping (p.tenant_id may refer to a different column), so it is not analyzed.
     ng(
         "SELECT * FROM users AS p(a, b, tenant_id) WHERE p.tenant_id = $1",
         Rule::ScopeUnsupported,
