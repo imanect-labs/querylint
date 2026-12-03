@@ -113,6 +113,15 @@ pub enum Msg {
     DynamicSql,
 }
 
+/// `lower(col)`, or `col::date` for a cast (`function` is then `::date`).
+fn wrapped(column: &str, function: &str) -> String {
+    if function.starts_with("::") {
+        format!("{column}{function}")
+    } else {
+        format!("{function}({column})")
+    }
+}
+
 fn either(cols: &[String]) -> String {
     cols.iter()
         .map(|c| format!("`{c}`"))
@@ -320,10 +329,12 @@ impl Msg {
                 "`{column}` の LIKE パターンがワイルドカードで始まるため B-tree 索引が使えない（pg_trgm の GIN/GiST 索引なら使える）"
             ),
             (Msg::FunctionOnIndexedColumn { table, column, function }, En) => format!(
-                "`{function}(...)` around `{table}.{column}` prevents its index from being used; compare the bare column or add an index on the expression"
+                "`{}` prevents the index on `{table}.{column}` from being used; compare the bare column or add an index on the expression",
+                wrapped(column, function)
             ),
             (Msg::FunctionOnIndexedColumn { table, column, function }, Ja) => format!(
-                "`{table}.{column}` を `{function}(...)` で包んでいるため索引が使えない。列のまま比較するか、式に索引を張る"
+                "`{}` と包んでいるため `{table}.{column}` の索引が使えない。列のまま比較するか、式に索引を張る",
+                wrapped(column, function)
             ),
             (Msg::UnindexedFilter { table, columns }, En) => format!(
                 "`{table}` is filtered on {} but no index starts with {}; this scans the whole table",

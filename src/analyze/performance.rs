@@ -76,6 +76,8 @@ struct Level<'a> {
     aliases: BTreeMap<String, BTreeSet<String>>,
     /// Whether every FROM item is a table the schema knows the columns of.
     closed: bool,
+    /// Whether every FROM item is a plain table reference (no CTE, subquery or function).
+    only_tables: bool,
     /// WHERE and inner-join ON conditions.
     quals: Vec<&'a Value>,
     /// Outer-join ON conditions (used only for their join columns).
@@ -90,6 +92,7 @@ impl<'a> Level<'a> {
             schema,
             aliases: BTreeMap::new(),
             closed: true,
+            only_tables: true,
             quals: Vec::new(),
             outer_quals: Vec::new(),
             using: Vec::new(),
@@ -124,7 +127,10 @@ impl<'a> Level<'a> {
                     items.extend(field(j, "larg"));
                     items.extend(field(j, "rarg"));
                 }
-                _ => l.closed = false,
+                _ => {
+                    l.closed = false;
+                    l.only_tables = false;
+                }
             }
         }
         l.quals.extend(field(body, "where_clause"));
@@ -135,7 +141,16 @@ impl<'a> Level<'a> {
         let schema_name = text(rv, "schemaname");
         let table = relname(rv);
         let ours = (schema_name.is_empty() || schema_name == "public") && !cte.contains(&table);
-        if !ours || self.schema.columns(&table).is_none() || self.schema.is_view(&table) {
+        if cte.contains(&table) {
+            self.only_tables = false;
+        }
+        // `users AS u(a, b)` renames the columns: they no longer match the schema.
+        let renamed = field(rv, "alias").is_some_and(|a| !list(a, "colnames").is_empty());
+        if renamed {
+            self.only_tables = false;
+        }
+        if !ours || renamed || self.schema.columns(&table).is_none() || self.schema.is_view(&table)
+        {
             self.closed = false;
             return;
         }
@@ -218,6 +233,11 @@ impl<'a> Level<'a> {
             .and_then(|f| f.last().map(|c| c.to_lowercase()))
             .unwrap_or_default();
         let resolved = self.resolve(colref);
+        // An unresolved column is judged only without a schema and over plain tables; otherwise
+        // it may belong to a view, a CTE, a subquery or a function, whose indexes are unknown.
+        if resolved.is_none() && !(self.schema.is_empty() && self.only_tables) {
+            return;
+        }
         // A trigram index serves `%…%`; when the table is uncertain, any of the level's tables.
         let candidates: Vec<String> = match &resolved {
             Some((t, _)) => vec![t.clone()],
@@ -467,9 +487,18 @@ fn wrapped_column(v: &Value) -> Option<(String, &Value)> {
             let col = cols.next()?;
             cols.next().is_none().then_some((name, col))
         }
+        // Only casts that change what is compared (to a date or time type) are certain to defeat
+        // the index; `email::text` on a varchar column, for one, does not.
         ("TypeCast", c) => {
             let col = field(c, "arg").and_then(|a| node_of(a, "ColumnRef"))?;
-            Some(("cast".to_string(), col))
+            let ty = field(c, "type_name")
+                .and_then(|t| svals(list(t, "names")))
+                .and_then(|n| n.last().map(|s| s.to_lowercase()))?;
+            matches!(
+                ty.as_str(),
+                "date" | "time" | "timetz" | "timestamp" | "timestamptz"
+            )
+            .then(|| (format!("::{ty}"), col))
         }
         _ => None,
     }

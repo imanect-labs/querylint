@@ -52,6 +52,8 @@ pub struct DynamicSite {
     pub end_line: usize,
     /// Whether the SQL is a `format!` with placeholders (values interpolated into the text).
     pub formatted: bool,
+    /// Lines of the `let` the argument reads, if any (part of the call's identity).
+    pub binding: Option<(usize, usize)>,
 }
 
 /// Result for one file.
@@ -217,28 +219,50 @@ fn format_sql(m: &syn::ExprMacro, scopes: &[Consts]) -> Option<(String, usize)> 
                 let spec: String = chars.by_ref().take_while(|&c| c != '}').collect();
                 let value = if spec.is_empty() {
                     next += 1;
-                    literal_sql(positional.get(next - 1)?, scopes)?
+                    format_arg(positional.get(next - 1)?, scopes)?
                 } else if let Ok(i) = spec.parse::<usize>() {
-                    literal_sql(positional.get(i)?, scopes)?
+                    format_arg(positional.get(i)?, scopes)?
                 } else if let Some(e) = named.get(spec.as_str()) {
-                    literal_sql(e, scopes)?
+                    format_arg(e, scopes)?
                 } else if spec.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                    // An implicitly captured name: only a visible `const`.
+                    // An implicitly captured name: a visible binding or `const`.
                     scopes
                         .iter()
                         .rev()
                         .find_map(|c| c.get(&spec))
                         .cloned()
                         .flatten()?
+                        .0
                 } else {
                     return None; // `{:?}`, `{x:>5}`, ...
                 };
-                out.push_str(&value.0);
+                out.push_str(&value);
             }
             c => out.push(c),
         }
     }
     Some((out, s.span().start().line))
+}
+
+/// The patterns of a function's parameters (`self` binds nothing that can hold SQL).
+fn fn_params(sig: &syn::Signature) -> impl Iterator<Item = &syn::Pat> {
+    sig.inputs.iter().filter_map(|a| match a {
+        syn::FnArg::Typed(t) => Some(&*t.pat),
+        syn::FnArg::Receiver(_) => None,
+    })
+}
+
+/// A `format!` argument as text: a recoverable SQL string, or a number / bool literal.
+fn format_arg(e: &Expr, scopes: &[Consts]) -> Option<String> {
+    if let Expr::Lit(l) = e {
+        match &l.lit {
+            Lit::Int(i) => return Some(i.base10_digits().to_string()),
+            Lit::Float(f) => return Some(f.base10_digits().to_string()),
+            Lit::Bool(b) => return Some(b.value.to_string()),
+            _ => {}
+        }
+    }
+    literal_sql(e, scopes).map(|(s, _)| s)
 }
 
 /// Whether a format string has a placeholder (`{}`, `{x}`; not `{{`).
@@ -269,40 +293,116 @@ fn is_interpolating_format(e: &Expr) -> bool {
     }
 }
 
-/// `let x = format!(...)` bindings of a block: name → whether the format interpolates.
-fn lets_of(stmts: &[syn::Stmt]) -> HashMap<String, bool> {
-    let mut out = HashMap::new();
-    for st in stmts {
-        let syn::Stmt::Local(l) = st else {
-            continue;
-        };
-        let pat = match &l.pat {
-            syn::Pat::Type(t) => &*t.pat,
-            p => p,
-        };
-        let syn::Pat::Ident(id) = pat else {
-            continue;
-        };
-        let formatted = l
-            .init
-            .as_ref()
-            .is_some_and(|i| is_interpolating_format(&i.expr));
-        out.insert(id.ident.to_string(), formatted);
+/// A `let` binding or a parameter, as seen by the calls after it.
+#[derive(Debug, Clone)]
+struct Local {
+    name: String,
+    /// The SQL it holds, when recoverable (immutable bindings only).
+    sql: Option<(String, usize)>,
+    /// Whether it holds an interpolating `format!`.
+    formatted: bool,
+    /// Lines of the `let` statement (`None` for parameters).
+    span: Option<(usize, usize)>,
+}
+
+/// Names bound by a pattern, and whether it is a single immutable name.
+fn pat_names(p: &syn::Pat, out: &mut Vec<String>) {
+    match p {
+        syn::Pat::Ident(i) => {
+            out.push(i.ident.to_string());
+            if let Some((_, sub)) = &i.subpat {
+                pat_names(sub, out);
+            }
+        }
+        syn::Pat::Type(t) => pat_names(&t.pat, out),
+        syn::Pat::Reference(r) => pat_names(&r.pat, out),
+        syn::Pat::Paren(pp) => pat_names(&pp.pat, out),
+        syn::Pat::Tuple(t) => t.elems.iter().for_each(|e| pat_names(e, out)),
+        syn::Pat::TupleStruct(t) => t.elems.iter().for_each(|e| pat_names(e, out)),
+        syn::Pat::Slice(sl) => sl.elems.iter().for_each(|e| pat_names(e, out)),
+        syn::Pat::Or(o) => o.cases.iter().for_each(|e| pat_names(e, out)),
+        syn::Pat::Struct(st) => st.fields.iter().for_each(|f| pat_names(&f.pat, out)),
+        _ => {}
     }
-    out
+}
+
+fn single_immutable(p: &syn::Pat) -> bool {
+    match p {
+        syn::Pat::Ident(i) => i.mutability.is_none() && i.subpat.is_none(),
+        syn::Pat::Type(t) => single_immutable(&t.pat),
+        _ => false,
+    }
 }
 
 /// Second pass: collects sqlx calls.
 struct Calls {
     /// Visible `const`s (stacked in file → module → block order).
     scopes: Vec<Consts>,
-    /// `let` bindings of the enclosing blocks (innermost last).
-    lets: Vec<HashMap<String, bool>>,
+    /// `let` bindings and parameters of the enclosing blocks, functions and closures, in the
+    /// order they were seen (so a call only sees the bindings before it).
+    lets: Vec<Vec<Local>>,
     imported: HashSet<String>,
     out: Extracted,
 }
 
 impl Calls {
+    /// The visible binding of a name (innermost, latest first).
+    fn local(&self, name: &str) -> Option<&Local> {
+        self.lets
+            .iter()
+            .rev()
+            .find_map(|layer| layer.iter().rev().find(|l| l.name == name))
+    }
+
+    /// The binding an argument reads (`&sql`, `sql.as_str()`, ...).
+    fn local_of(&self, e: &Expr) -> Option<&Local> {
+        match e {
+            Expr::Reference(r) => self.local_of(&r.expr),
+            Expr::Paren(p) => self.local_of(&p.expr),
+            Expr::Group(g) => self.local_of(&g.expr),
+            Expr::Unary(u) => self.local_of(&u.expr),
+            Expr::MethodCall(m) => self.local_of(&m.receiver),
+            Expr::Path(p) => self.local(&p.path.get_ident()?.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The SQL of an expression, with visible bindings shadowing `const`s of the same name.
+    fn recover(&mut self, e: &Expr) -> Option<(String, usize)> {
+        let mut layer = Consts::new();
+        for l in self.lets.iter().flatten() {
+            layer.insert(l.name.clone(), l.sql.clone());
+        }
+        self.scopes.push(layer);
+        let sql = literal_sql(e, &self.scopes);
+        self.scopes.pop();
+        sql
+    }
+
+    fn with_params<'p>(
+        &mut self,
+        pats: impl Iterator<Item = &'p syn::Pat>,
+        f: impl FnOnce(&mut Self),
+    ) {
+        let mut names = Vec::new();
+        for p in pats {
+            pat_names(p, &mut names);
+        }
+        self.lets.push(
+            names
+                .into_iter()
+                .map(|name| Local {
+                    name,
+                    sql: None,
+                    formatted: false,
+                    span: None,
+                })
+                .collect(),
+        );
+        f(self);
+        self.lets.pop();
+    }
+
     /// Whether a dynamic SQL argument is (or names a local bound to) an interpolating `format!`.
     fn formatted(&self, e: &Expr) -> bool {
         match e {
@@ -316,10 +416,11 @@ impl Calls {
                     "as_str" | "as_ref" | "to_string" | "to_owned" | "clone" | "into"
                 ) && self.formatted(&m.receiver)
             }
-            Expr::Path(p) => p.path.get_ident().is_some_and(|id| {
-                let id = id.to_string();
-                self.lets.iter().rev().find_map(|l| l.get(&id)).copied() == Some(true)
-            }),
+            Expr::Path(p) => p
+                .path
+                .get_ident()
+                .and_then(|id| self.local(&id.to_string()))
+                .is_some_and(|l| l.formatted),
             e => is_interpolating_format(e),
         }
     }
@@ -358,7 +459,7 @@ impl<'ast> Visit<'ast> for Calls {
                 syn::Stmt::Item(it) => Some(it),
                 _ => None,
             })));
-        self.lets.push(lets_of(&b.stmts));
+        self.lets.push(Vec::new());
         syn::visit::visit_block(self, b);
         self.lets.pop();
         self.scopes.pop();
@@ -366,13 +467,61 @@ impl<'ast> Visit<'ast> for Calls {
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
         if !is_test_attr(&f.attrs) {
-            syn::visit::visit_item_fn(self, f);
+            self.with_params(fn_params(&f.sig), |s| syn::visit::visit_item_fn(s, f));
         }
     }
 
     fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
         if !is_test_attr(&f.attrs) {
-            syn::visit::visit_impl_item_fn(self, f);
+            self.with_params(fn_params(&f.sig), |s| syn::visit::visit_impl_item_fn(s, f));
+        }
+    }
+
+    fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
+        self.with_params(c.inputs.iter(), |s| syn::visit::visit_expr_closure(s, c));
+    }
+
+    // `for x in ...`, `if let` / `while let` and `match` arms bind names too: they shadow.
+    fn visit_expr_for_loop(&mut self, f: &'ast syn::ExprForLoop) {
+        self.visit_expr(&f.expr);
+        self.with_params(std::iter::once(&*f.pat), |s| s.visit_block(&f.body));
+    }
+
+    fn visit_arm(&mut self, a: &'ast syn::Arm) {
+        self.with_params(std::iter::once(&a.pat), |s| syn::visit::visit_arm(s, a));
+    }
+
+    fn visit_expr_let(&mut self, l: &'ast syn::ExprLet) {
+        syn::visit::visit_expr_let(self, l);
+        let mut names = Vec::new();
+        pat_names(&l.pat, &mut names);
+        if let Some(layer) = self.lets.last_mut() {
+            layer.extend(names.into_iter().map(|name| Local {
+                name,
+                sql: None,
+                formatted: false,
+                span: None,
+            }));
+        }
+    }
+
+    fn visit_local(&mut self, l: &'ast syn::Local) {
+        // The initializer runs before the binding exists.
+        syn::visit::visit_local(self, l);
+        let init = l.init.as_ref().map(|i| &*i.expr);
+        let single = single_immutable(&l.pat);
+        let sql = init.filter(|_| single).and_then(|e| self.recover(e));
+        let formatted = single && sql.is_none() && init.is_some_and(|e| self.formatted(e));
+        let span = Some((l.span().start().line, l.span().end().line));
+        let mut names = Vec::new();
+        pat_names(&l.pat, &mut names);
+        if let Some(layer) = self.lets.last_mut() {
+            layer.extend(names.into_iter().map(|name| Local {
+                name,
+                sql: sql.clone(),
+                formatted,
+                span,
+            }));
         }
     }
 
@@ -381,8 +530,9 @@ impl<'ast> Visit<'ast> for Calls {
             if self.is_sink(&p.path) {
                 let call_line = p.span().start().line;
                 let arg = c.args.first();
-                let via_const = matches!(arg, Some(Expr::Path(_)));
-                match arg.and_then(|a| literal_sql(a, &self.scopes)) {
+                let via_const =
+                    arg.is_some_and(|a| matches!(a, Expr::Path(_)) || self.local_of(a).is_some());
+                match arg.and_then(|a| self.recover(a)) {
                     Some((sql, sql_line)) => self.out.sites.push(SqlSite {
                         call_line,
                         sql_line,
@@ -393,6 +543,7 @@ impl<'ast> Visit<'ast> for Calls {
                         line: call_line,
                         end_line: arg.map_or(call_line, |a| a.span().end().line),
                         formatted: arg.is_some_and(|a| self.formatted(a)),
+                        binding: arg.and_then(|a| self.local_of(a)).and_then(|l| l.span),
                     }),
                 }
             }
@@ -577,7 +728,8 @@ fn h() { sqlx::query("SELECT 1 FROM test_fn"); }
             vec![DynamicSite {
                 line: 10,
                 end_line: 10,
-                formatted: true
+                formatted: true,
+                binding: None,
             }]
         );
     }
@@ -606,6 +758,50 @@ fn f(t: &str) {
         );
         let got: Vec<(usize, bool)> = x.dynamic.iter().map(|d| (d.line, d.formatted)).collect();
         assert_eq!(got, vec![(7, true), (8, true)]);
+    }
+
+    /// (line, formatted) of the dynamic calls, and the recovered SQL.
+    fn kinds(src: &str) -> (Vec<(usize, bool)>, Vec<String>) {
+        let x = extract(src).unwrap();
+        (
+            x.dynamic.iter().map(|d| (d.line, d.formatted)).collect(),
+            x.sites.into_iter().map(|s| s.sql).collect(),
+        )
+    }
+
+    #[test]
+    fn let_bindings_follow_source_order_and_shadowing() {
+        // A `let` of consts and literals is recovered and checked like a literal.
+        let (d, s) = kinds(
+            "const COLS: &str = \"id\";\nfn f() {\n    let sql = format!(\"SELECT {COLS} FROM users LIMIT {}\", 10);\n    sqlx::query(&sql);\n}\n",
+        );
+        assert_eq!(
+            (d, s),
+            (vec![], vec!["SELECT id FROM users LIMIT 10".to_string()])
+        );
+        // Only the bindings before the call count.
+        let (d, _) = kinds(
+            "fn f(t: &str) {\n    let sql = format!(\"SELECT {t}\");\n    sqlx::query(&sql);\n    let sql = String::from(\"x\");\n    sqlx::query(&sql);\n}\n",
+        );
+        assert_eq!(d, vec![(3, true), (5, false)]);
+        let (d, _) = kinds(
+            "fn f(t: &str) {\n    let sql = build();\n    sqlx::query(&sql);\n    let sql = format!(\"{t}\");\n}\n",
+        );
+        assert_eq!(d, vec![(3, false)]);
+        // Closure, function and loop parameters shadow outer bindings and consts.
+        let (d, _) = kinds(
+            "fn f(t: &str, items: &[String]) {\n    let sql = format!(\"SELECT {t}\");\n    items.iter().map(|sql| sqlx::query(sql));\n    for sql in items { sqlx::query(sql); }\n}\n",
+        );
+        assert_eq!(d, vec![(3, false), (4, false)]);
+        let (d, s) = kinds(
+            "const COLS: &str = \"id\";\nfn f(COLS: &str) {\n    sqlx::query(&format!(\"SELECT {COLS} FROM users\"));\n}\n",
+        );
+        assert_eq!((d, s), (vec![(3, true)], vec![]));
+        // A mutable binding may be appended to later: not recovered.
+        let (d, s) = kinds(
+            "fn f() {\n    let mut sql = format!(\"SELECT 1\");\n    sql.push_str(\" FROM t\");\n    sqlx::query(&sql);\n}\n",
+        );
+        assert_eq!((d, s), (vec![(4, false)], vec![]));
     }
 
     #[test]
