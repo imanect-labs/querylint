@@ -89,7 +89,13 @@ impl Checker<'_> {
     fn collect_names(&mut self, v: &Value) {
         walk(v, &mut |kind, body| match kind {
             "RangeVar" => {
-                if let Some(table) = self.base_table(body) {
+                // `users AS u(a, b)` renames the columns: `u.a` is not a column of `users`.
+                let renamed = field(body, "alias").is_some_and(|a| !list(a, "colnames").is_empty());
+                if renamed {
+                    if let Some(a) = field(body, "alias") {
+                        self.other_names.insert(text(a, "aliasname").to_lowercase());
+                    }
+                } else if let Some(table) = self.base_table(body) {
                     let name = field(body, "alias")
                         .map(|a| text(a, "aliasname").to_lowercase())
                         .filter(|a| !a.is_empty())
@@ -230,8 +236,12 @@ impl Checker<'_> {
                 self.unknown_column(table, &col, loc);
             }
         }
-        // Omitted NOT NULL columns without a default (only when the column list is explicit).
-        if cols.is_empty() || self.schema.is_view(table) {
+        // Omitted NOT NULL columns without a default (only when the column list is explicit, and
+        // no BEFORE INSERT trigger may fill them in).
+        if cols.is_empty()
+            || self.schema.is_view(table)
+            || self.schema.has_before_insert_trigger(table)
+        {
             return;
         }
         let given: BTreeSet<&str> = cols.iter().map(|(c, _)| c.as_str()).collect();
@@ -301,7 +311,10 @@ impl Checker<'_> {
                 if let Some(f) = svals(list(b, "fields")) {
                     if let [col] = f.as_slice() {
                         let col = col.to_lowercase();
-                        if !outputs.contains(&col) && self.missing(&table, &col) {
+                        // `to_jsonb(u)` names the whole row of `u`, not a column.
+                        let row =
+                            self.aliases.contains_key(&col) || self.other_names.contains(&col);
+                        if !outputs.contains(&col) && !row && self.missing(&table, &col) {
                             found.push((col, location(b)));
                         }
                     }

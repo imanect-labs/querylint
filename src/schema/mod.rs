@@ -73,6 +73,12 @@ pub(crate) struct Table {
     /// Columns that get a value when an INSERT omits them (DEFAULT, identity, serial, generated).
     defaults: BTreeSet<String>,
     indexes: Vec<Index>,
+    /// Whether the columns come from a column list (CREATE TABLE), so a missing column is really
+    /// missing. False for relations only seen through ALTER / CREATE INDEX (e.g. an index on a
+    /// materialized view or a `CREATE TABLE AS` table).
+    columns_known: bool,
+    /// Whether a BEFORE INSERT trigger may fill columns an INSERT omits.
+    before_insert_trigger: bool,
 }
 
 /// Tables and views by name (lowercase).
@@ -81,6 +87,8 @@ pub struct Schema {
     tables: BTreeMap<String, Table>,
     /// Views and materialized views (columns not tracked).
     views: BTreeSet<String>,
+    /// Parent → children (`PARTITION OF`: `true`; `INHERITS`: `false`).
+    children: BTreeMap<String, Vec<(String, bool)>>,
 }
 
 impl Schema {
@@ -90,7 +98,10 @@ impl Schema {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut t = Table::default();
+        let mut t = Table {
+            columns_known: true,
+            ..Table::default()
+        };
         for c in columns {
             push_unique(&mut t.columns, c.into().to_lowercase());
         }
@@ -123,7 +134,14 @@ impl Schema {
 
     /// Whether the name is a known view (whose columns are not tracked).
     pub fn is_view(&self, name: &str) -> bool {
-        self.views.contains(name) && !self.tables.contains_key(name)
+        self.views.contains(name) && !self.tables.get(name).is_some_and(|t| t.columns_known)
+    }
+
+    /// Whether a BEFORE INSERT trigger on the table may fill columns an INSERT omits.
+    pub fn has_before_insert_trigger(&self, table: &str) -> bool {
+        self.tables
+            .get(table)
+            .is_some_and(|t| t.before_insert_trigger)
     }
 
     /// Whether the column is NOT NULL. `None` when the table or column is unknown.
@@ -154,12 +172,16 @@ impl Schema {
     pub fn has_column(&self, table: &str, column: &str) -> Option<bool> {
         self.tables
             .get(table)
+            .filter(|t| t.columns_known)
             .map(|t| t.columns.iter().any(|c| c == column))
     }
 
-    /// Columns of the table (known tables only, in definition order).
+    /// Columns of the table (tables whose columns are known only, in definition order).
     pub fn columns(&self, table: &str) -> Option<&[String]> {
-        self.tables.get(table).map(|t| t.columns.as_slice())
+        self.tables
+            .get(table)
+            .filter(|t| t.columns_known)
+            .map(|t| t.columns.as_slice())
     }
 
     /// Indexes of the table (empty for unknown tables).

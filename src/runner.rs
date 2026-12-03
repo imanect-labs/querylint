@@ -220,12 +220,19 @@ pub fn scan_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Repo
             .flat_map(|&(a, b)| (a.max(1)..=b).filter_map(|n| comments.get(&n)))
             .map(String::as_str)
             .collect();
-        let text: Vec<&str> = lines
-            .get(d.line.saturating_sub(1)..d.end_line.min(lines.len()))
-            .unwrap_or_default()
-            .iter()
-            .map(|l| l.trim())
-            .collect();
+        // The call's argument, and the `let` it reads: editing either changes the identity.
+        let span_text = |(a, b): (usize, usize)| {
+            lines
+                .get(a.saturating_sub(1)..b.min(lines.len()))
+                .unwrap_or_default()
+                .iter()
+                .map(|l| l.trim())
+                .collect::<Vec<_>>()
+        };
+        let mut text = span_text((d.line, d.end_line));
+        if let Some(b) = d.binding {
+            text.extend(span_text(b));
+        }
         dynamic_site(path, d, &text, &near, checker, report);
     }
     for site in &x.sites {
@@ -553,6 +560,16 @@ mod tests {
             r.violations[0].snippet,
             "sqlx::query(&format!(\"SELECT 1 FROM {t}\"));"
         );
+        // Editing the `let` a call reads changes its identity.
+        let a =
+            "fn f(t: &str) {\n    let sql = format!(\"SELECT {t}\");\n    sqlx::query(&sql);\n}\n";
+        let b =
+            "fn f(t: &str) {\n    let sql = format!(\"DELETE {t}\");\n    sqlx::query(&sql);\n}\n";
+        let (ra, rb) = (
+            scan("e.rs", a, &Severities::default()),
+            scan("e.rs", b, &Severities::default()),
+        );
+        assert_ne!(ra.violations[0].entry, rb.violations[0].entry);
         // The fingerprint follows the source line, not the line number.
         let moved = scan("d.rs", &format!("\n\n{src}"), &Severities::default());
         assert_eq!(moved.violations[0].entry, r.violations[0].entry);

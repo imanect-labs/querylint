@@ -12,6 +12,14 @@ use super::{push_unique, relname, Index, IndexKey, Schema, Table};
 use crate::ast::{self, field, int, list, node, node_of, sval, svals, text};
 use crate::message::Warning;
 
+/// `AlterTableType::AT_AddIdentity`.
+const AT_ADD_IDENTITY: i64 = 64;
+/// `CREATE_TABLE_LIKE_INDEXES` (part of `INCLUDING ALL` too).
+const LIKE_INCLUDING_INDEXES: i64 = 1 << 6;
+/// `TRIGGER_TYPE_BEFORE` / `TRIGGER_TYPE_INSERT`.
+const TRIGGER_BEFORE: i64 = 1 << 1;
+const TRIGGER_INSERT: i64 = 1 << 2;
+
 impl Schema {
     /// Applies DDL (one file). Unparsable statements are pushed to `warnings` and skipped.
     pub fn apply_ddl(&mut self, sql: &str, warnings: &mut Vec<Warning>) {
@@ -74,6 +82,7 @@ impl Schema {
                 }
             }
             "IndexStmt" => self.create_index(body),
+            "CreateTrigStmt" => self.create_trigger(body),
             "AlterTableStmt" => self.alter(body),
             "RenameStmt" => self.rename(body),
             "DropStmt" => self.drop(body),
@@ -118,9 +127,13 @@ impl Schema {
         {
             return;
         }
-        let mut t = Table::default();
+        let mut t = Table {
+            columns_known: true,
+            ..Table::default()
+        };
         // PARTITION OF / INHERITS inherit the parent's columns, NOT NULL, defaults; a partition
-        // also gets the parent's (partitioned) indexes.
+        // also gets the parent's (partitioned) indexes and row triggers. Later changes to the
+        // parent reach the child through `children`.
         let partition = field(body, "partbound").is_some();
         for parent in list(body, "inh_relations") {
             if let Some(p) = node_of(parent, "RangeVar").map(relname) {
@@ -128,7 +141,12 @@ impl Schema {
                     copy_columns(&mut t, pt);
                     if partition {
                         t.indexes.extend(pt.indexes.iter().cloned());
+                        t.before_insert_trigger |= pt.before_insert_trigger;
                     }
+                }
+                let kids = self.children.entry(p).or_default();
+                if !kids.iter().any(|(c, _)| *c == name) {
+                    kids.push((name.clone(), partition));
                 }
             }
         }
@@ -139,11 +157,16 @@ impl Schema {
                     apply_column(&mut t, &col, def);
                     push_unique(&mut t.columns, col);
                 }
-                // LIKE copies columns, NOT NULL and (with INCLUDING DEFAULTS / ALL) defaults.
+                // LIKE copies columns and NOT NULL, and indexes with INCLUDING INDEXES / ALL.
+                // Defaults are copied whatever INCLUDING says: that can only hide
+                // `schema/insert-missing-not-null` findings, never invent them.
                 Some(("TableLikeClause", like)) => {
                     if let Some(src) = field(like, "relation").map(relname) {
                         if let Some(st) = self.tables.get(&src) {
                             copy_columns(&mut t, st);
+                            if int(like, "options") & LIKE_INCLUDING_INDEXES != 0 {
+                                t.indexes.extend(st.indexes.iter().cloned());
+                            }
                         }
                     }
                 }
@@ -152,6 +175,8 @@ impl Schema {
             }
         }
         let entry = self.tables.entry(name).or_default();
+        entry.columns_known = true;
+        entry.before_insert_trigger |= t.before_insert_trigger;
         for c in t.columns {
             push_unique(&mut entry.columns, c);
         }
@@ -178,13 +203,56 @@ impl Schema {
             keys,
             predicate: field(body, "where_clause").map_or_else(Vec::new, columns_in),
         };
-        self.table_mut(&table).indexes.push(index);
+        let inh =
+            field(body, "relation").is_some_and(|r| r.get("inh") != Some(&Value::Bool(false)));
+        for t in self.targets(&table, inh, true) {
+            self.table_mut(&t).indexes.push(index.clone());
+        }
+    }
+
+    /// `CREATE TRIGGER ... BEFORE INSERT`: the trigger may fill columns an INSERT omits.
+    fn create_trigger(&mut self, body: &Value) {
+        let Some(table) = field(body, "relation").map(relname) else {
+            return;
+        };
+        if int(body, "timing") & TRIGGER_BEFORE != 0 && int(body, "events") & TRIGGER_INSERT != 0 {
+            for t in self.targets(&table, true, true) {
+                self.table_mut(&t).before_insert_trigger = true;
+            }
+        }
+    }
+
+    /// The table and, unless `ONLY` was written (`inh` false), its descendants: partitions only,
+    /// or partitions and inheritance children.
+    fn targets(&self, table: &str, inh: bool, partitions_only: bool) -> Vec<String> {
+        let mut out = vec![table.to_string()];
+        let mut i = 0;
+        while inh && i < out.len() {
+            if let Some(kids) = self.children.get(&out[i]) {
+                for (c, partition) in kids {
+                    if (*partition || !partitions_only) && !out.contains(c) {
+                        out.push(c.clone());
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
     }
 
     fn alter(&mut self, body: &Value) {
-        let Some(name) = field(body, "relation").map(relname) else {
+        let Some(rel) = field(body, "relation") else {
             return;
         };
+        let inh = rel.get("inh") != Some(&Value::Bool(false));
+        // Column changes reach partitions and inheritance children unless ONLY was written.
+        for name in self.targets(&relname(rel), inh, false) {
+            self.alter_one(&name, body);
+        }
+    }
+
+    fn alter_one(&mut self, name: &str, body: &Value) {
+        let name = name.to_string();
         for cmd in list(body, "cmds") {
             let Some(cmd) = node_of(cmd, "AlterTableCmd") else {
                 continue;
@@ -228,6 +296,12 @@ impl Schema {
                         t.defaults.remove(&col);
                     }
                 }
+                // ALTER COLUMN ... ADD GENERATED ... AS IDENTITY
+                AT_ADD_IDENTITY => {
+                    let t = self.table_mut(&name);
+                    t.defaults.insert(col.clone());
+                    t.not_null.insert(col);
+                }
                 ast::AT_ADD_CONSTRAINT => {
                     if let Some(c) = field(cmd, "def").and_then(|d| node_of(d, "Constraint")) {
                         apply_table_constraint(self.table_mut(&name), c);
@@ -245,8 +319,20 @@ impl Schema {
                 let Some(name) = field(body, "relation").map(relname) else {
                     return;
                 };
+                // ALTER TABLE ... RENAME also renames views and materialized views.
                 if let Some(t) = self.tables.remove(&name) {
-                    self.tables.insert(new, t);
+                    self.tables.insert(new.clone(), t);
+                }
+                if self.views.remove(&name) {
+                    self.views.insert(new.clone());
+                }
+                if let Some(kids) = self.children.remove(&name) {
+                    self.children.insert(new.clone(), kids);
+                }
+                for kids in self.children.values_mut() {
+                    for (c, _) in kids.iter_mut().filter(|(c, _)| *c == name) {
+                        c.clone_from(&new);
+                    }
                 }
             }
             ast::OBJECT_VIEW | ast::OBJECT_MATVIEW => {

@@ -75,6 +75,17 @@ fn leading_wildcard_like() {
     // A trigram index serves the pattern.
     ok("SELECT id FROM users WHERE name ILIKE '%' || $1 || '%'");
     ok("SELECT u.id FROM users u JOIN teams t ON t.id = u.team_id WHERE name LIKE '%x'");
+    // Columns of CTEs, subqueries, functions and views have unknown indexes.
+    ok("WITH c AS (SELECT note FROM users) SELECT 1 FROM c WHERE note LIKE '%x'");
+    ok("SELECT 1 FROM unnest($1::text[]) k WHERE k LIKE '%x'");
+    let f = check(
+        "SELECT 1 FROM (SELECT 'a' AS c) s WHERE c LIKE '%x'",
+        &Schema::default(),
+        &[],
+    );
+    assert!(f
+        .iter()
+        .all(|f| f.rule != Rule::PerformanceLeadingWildcardLike));
 }
 
 #[test]
@@ -95,10 +106,16 @@ fn function_on_indexed_column() {
         "SELECT id FROM users u WHERE $1 = upper(u.email)",
         Rule::PerformanceFunctionOnIndexedColumn,
     );
-    ng(
-        "SELECT id FROM teams WHERE title::varchar = $1",
+    let m = ng(
+        "SELECT msg FROM logs WHERE at::date = $1",
         Rule::PerformanceFunctionOnIndexedColumn,
     );
+    assert_eq!(
+        m.render(querylint::Lang::En).split('`').nth(1),
+        Some("at::date")
+    );
+    // A cast that does not change what is compared (here to another text type) is not reported.
+    ok("SELECT id FROM teams WHERE title::varchar = $1");
     // An expression index on the same function.
     ok("SELECT id FROM teams WHERE lower(slug) = $1");
     // Not indexed at all (that is `unindexed-filter`'s business, not this rule's).
@@ -162,4 +179,35 @@ fn unindexed_filter() {
     ok("SELECT id FROM logs");
     // Unknown tables and views are not judged.
     ok("SELECT 1 FROM elsewhere WHERE x = $1");
+}
+
+#[test]
+fn indexes_follow_like_and_partitions() {
+    let mut s = Schema::default();
+    let mut w = Vec::new();
+    s.apply_ddl(
+        "CREATE TABLE users (id int PRIMARY KEY, email text, note text);
+         CREATE INDEX users_email ON users (email);
+         CREATE TABLE copy_all (LIKE users INCLUDING ALL);
+         CREATE TABLE copy_bare (LIKE users);
+         CREATE TABLE p (k int, v text) PARTITION BY LIST (k);
+         CREATE TABLE p0 PARTITION OF p FOR VALUES IN (0);
+         CREATE INDEX p_v ON p (v);",
+        &mut w,
+    );
+    assert!(w.is_empty(), "{w:?}");
+    let rules = |sql: &str| -> Vec<Rule> {
+        check(sql, &s, &[])
+            .into_iter()
+            .map(|f| f.rule)
+            .filter(|r| r.pack() == "performance")
+            .collect()
+    };
+    assert_eq!(rules("SELECT 1 FROM copy_all WHERE email = $1"), vec![]);
+    assert_eq!(
+        rules("SELECT 1 FROM copy_bare WHERE email = $1"),
+        vec![Rule::PerformanceUnindexedFilter]
+    );
+    // An index created on the partitioned parent after its partitions exist.
+    assert_eq!(rules("SELECT 1 FROM p0 WHERE v = $1"), vec![]);
 }
