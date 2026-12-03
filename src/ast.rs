@@ -100,7 +100,7 @@ mod tests {
         assert_eq!(text(&v, "s"), "x");
         assert_eq!(text(&v, "zz"), "");
         assert_eq!(list(&v, "l").len(), 1);
-        assert!(list(&v, "zz").is_empty());
+        assert_eq!(list(&v, "zz").len(), 0);
         assert_eq!(location(&json!({"location": -1})), None);
         assert_eq!(location(&json!({"location": 4})), Some(4));
     }

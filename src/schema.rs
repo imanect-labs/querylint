@@ -316,7 +316,7 @@ mod tests {
             "CREATE TABLE ok (tenant_id text); CREATE TABLEX bad (x int);",
             &mut w,
         );
-        assert!(!w.is_empty());
+        assert_eq!(w.len(), 1, "{w:?}");
         assert_eq!(s.has_column("ok", "tenant_id"), Some(true));
     }
 
@@ -325,7 +325,7 @@ mod tests {
         let s = schema("CREATE TABLE a (tenant_id text);");
         let mut sc = scope(&["tenant_id"]);
         sc.exclude_tables.insert("a".into(), "理由".into());
-        assert!(s.scoped_tables(&sc).is_empty());
+        assert_eq!(s.scoped_tables(&sc), Vec::<&str>::new());
         assert_eq!(s.len(), 1);
         assert!(!s.is_empty());
         assert!(s.columns("a").is_some());
