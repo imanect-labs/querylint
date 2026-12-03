@@ -44,6 +44,12 @@ pub enum Rule {
     SchemaUnknownColumn,
     /// An INSERT that omits a NOT NULL column without a default.
     SchemaInsertMissingNotNull,
+    /// `LIKE '%...'`: no B-tree can be used.
+    PerformanceLeadingWildcardLike,
+    /// A function or cast around an indexed column, without a matching expression index.
+    PerformanceFunctionOnIndexedColumn,
+    /// A table filtered only on columns that lead no index.
+    PerformanceUnindexedFilter,
 }
 
 impl Rule {
@@ -66,6 +72,9 @@ impl Rule {
         Rule::SchemaUnknownTable,
         Rule::SchemaUnknownColumn,
         Rule::SchemaInsertMissingNotNull,
+        Rule::PerformanceLeadingWildcardLike,
+        Rule::PerformanceFunctionOnIndexedColumn,
+        Rule::PerformanceUnindexedFilter,
     ];
 
     /// The stable identifier, e.g. `scope/missing-predicate`.
@@ -88,6 +97,9 @@ impl Rule {
             Rule::SchemaUnknownTable => "schema/unknown-table",
             Rule::SchemaUnknownColumn => "schema/unknown-column",
             Rule::SchemaInsertMissingNotNull => "schema/insert-missing-not-null",
+            Rule::PerformanceLeadingWildcardLike => "performance/leading-wildcard-like",
+            Rule::PerformanceFunctionOnIndexedColumn => "performance/function-on-indexed-column",
+            Rule::PerformanceUnindexedFilter => "performance/unindexed-filter",
         }
     }
 
@@ -110,8 +122,13 @@ impl Rule {
     pub fn default_severity(self) -> Severity {
         match self {
             // Often intentional (`NOT IN` over a column that cannot be NULL in practice, a
-            // deliberately arbitrary row), so reported without failing by default.
-            Rule::CorrectnessNotInSubquery | Rule::CorrectnessLimitWithoutOrder => Severity::Warn,
+            // deliberately arbitrary row), so reported without failing by default. Whether a
+            // scan matters depends on table size, which a linter cannot see.
+            Rule::CorrectnessNotInSubquery
+            | Rule::CorrectnessLimitWithoutOrder
+            | Rule::PerformanceLeadingWildcardLike
+            | Rule::PerformanceFunctionOnIndexedColumn
+            | Rule::PerformanceUnindexedFilter => Severity::Warn,
             _ => Severity::Error,
         }
     }

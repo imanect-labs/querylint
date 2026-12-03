@@ -52,6 +52,8 @@ pub struct Index {
     /// Access method (`btree`, `gin`, `gist`, ...).
     pub method: String,
     pub keys: Vec<IndexKey>,
+    /// Columns the WHERE clause of a partial index reads (empty for a full index).
+    pub predicate: Vec<String>,
 }
 
 impl Index {

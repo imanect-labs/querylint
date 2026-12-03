@@ -395,6 +395,7 @@ mod tests {
     fn only_scope(mut m: BTreeMap<String, Severity>) -> Severities {
         m.entry("safety".into()).or_insert(Severity::Off);
         m.entry("correctness".into()).or_insert(Severity::Off);
+        m.entry("performance".into()).or_insert(Severity::Off);
         Severities::new(m).unwrap()
     }
 
@@ -513,7 +514,9 @@ mod tests {
     #[test]
     fn sql_allow_comments_belong_to_one_statement() {
         let (schema, scopes) = (schema(), scopes());
-        let severities = Severities::default();
+        let mut m = BTreeMap::new();
+        m.insert("performance".to_string(), Severity::Off);
+        let severities = Severities::new(m).unwrap();
         let checker = Checker {
             schema: &schema,
             scopes: &scopes,

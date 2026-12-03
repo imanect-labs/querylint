@@ -2,7 +2,15 @@
 
 use std::collections::BTreeMap;
 
-use querylint::{check, Msg, Rule, Schema, ScopeSpec};
+use querylint::{Finding, Msg, Rule, Schema, ScopeSpec};
+
+/// [`querylint::check`] limited to the packs this file specifies (scope and syntax).
+fn check(sql: &str, schema: &Schema, scopes: &[ScopeSpec]) -> Vec<Finding> {
+    querylint::check(sql, schema, scopes)
+        .into_iter()
+        .filter(|f| matches!(f.rule.pack(), "scope" | "syntax"))
+        .collect()
+}
 
 fn scope(name: &str, cols: &[&str]) -> ScopeSpec {
     ScopeSpec {

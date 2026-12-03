@@ -176,6 +176,7 @@ impl Schema {
                 m => m.to_lowercase(),
             },
             keys,
+            predicate: field(body, "where_clause").map_or_else(Vec::new, columns_in),
         };
         self.table_mut(&table).indexes.push(index);
     }
@@ -351,6 +352,7 @@ fn apply_column(t: &mut Table, col: &str, def: &Value) {
                         name: col.to_string(),
                         opclass: None,
                     }],
+                    predicate: Vec::new(),
                 });
             }
             _ => {}
@@ -385,6 +387,7 @@ fn apply_table_constraint(t: &mut Table, c: &Value) {
                 opclass: None,
             })
             .collect(),
+        predicate: Vec::new(),
     });
 }
 
@@ -417,4 +420,35 @@ fn index_uses(i: &Index, col: &str) -> bool {
         IndexKey::Column { name, .. } | IndexKey::Function { column: name, .. } => name == col,
         IndexKey::Expression => false,
     })
+}
+
+/// Columns an expression reads (the WHERE clause of a partial index).
+fn columns_in(v: &Value) -> Vec<String> {
+    fn go(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(c) = m.get("ColumnRef") {
+                    if let Some(col) =
+                        svals(list(c, "fields")).and_then(|f| f.last().map(|s| s.to_lowercase()))
+                    {
+                        if !out.contains(&col) {
+                            out.push(col);
+                        }
+                    }
+                }
+                for child in m.values() {
+                    go(child, out);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    go(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    go(v, &mut out);
+    out
 }
