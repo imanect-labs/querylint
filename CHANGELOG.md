@@ -15,15 +15,16 @@ correctness.
 
 - Schema pack (`schema/*`): unknown tables, unknown columns (reported only where the table is
   certain), and INSERTs that omit a NOT NULL column without a default. The schema model now also
-  learns column defaults, views, materialized views and indexes (method, operator class,
-  expression keys, partial-index predicates).
+  learns column defaults and identity, views, materialized views, indexes (method, operator
+  class, expression keys, partial-index predicates) and BEFORE INSERT triggers, and applies
+  column and index changes to partitions and inheritance children.
 - Performance pack (`performance/*`, warn by default): LIKE patterns with a leading wildcard
   (unless a pg_trgm index covers the column), functions or casts around an indexed column without
   a matching expression index, and tables filtered only on columns no index starts with.
 - Injection pack (`injection/*`): SQL built with a `format!` that interpolates values (error) and
   other SQL built at runtime (warn). Their baseline fingerprint is the call's source text.
-- A `format!` whose placeholders are all literals or `const`s is recovered as SQL and checked like
-  a literal.
+- A `format!` whose placeholders are all literals or `const`s, directly or through an immutable
+  `let`, is recovered as SQL and checked like a literal.
 
 ### Changed
 

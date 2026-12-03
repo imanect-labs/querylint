@@ -137,7 +137,7 @@ SELECT * FROM documents WHERE tenant_id = $1 OR id = $2    -- これも読める
 | 検査 | 報告するもの | 既定 |
 |---|---|---|
 | `performance/leading-wildcard-like` | `LIKE '%…'` / `ILIKE '_…'`。`pg_trgm` の GIN/GiST 索引がその列にあれば報告しない | warn |
-| `performance/function-on-indexed-column` | 索引のある `col` を `lower(col) = …` や `col::date = …` のように包んでおり、その式の索引が無い | warn |
+| `performance/function-on-indexed-column` | 索引のある `col` を `lower(col) = …` や日付・時刻型へのキャスト（`col::date = …`）で包んでおり、その式の索引が無い | warn |
 | `performance/unindexed-filter` | 絞り込みに使う列のどれでも始まる索引が無い。条件にその列を読む部分索引や、結合列の索引は使えるものとして数える | warn |
 
 ### `injection`: 実行時に組み立てる SQL
@@ -148,7 +148,7 @@ SELECT * FROM documents WHERE tenant_id = $1 OR id = $2    -- これも読める
 | `injection/dynamic-sql` | その他の方法で実行時に組み立てた SQL（変数・関数の戻り値）。検査できない | warn |
 
 `format!("SELECT {COLUMNS} FROM users WHERE id = $1")` のように、埋め込む値がすべてリテラルか `const` の `format!` は
-報告しません。SQL に復元し、リテラルの SQL と同じく他のパックで検査します。
+報告しません（それを保持する不変の `let` も同じ）。SQL に復元し、リテラルの SQL と同じく他のパックで検査します。
 
 ## 使い方
 
@@ -188,9 +188,9 @@ tenants = "テナント台帳そのもの"
 
 - **スキーマ** は migration から読み取ります。
   - 表: `CREATE TABLE`・`PARTITION OF`・`LIKE`・名前の変更・`DROP TABLE`。
-  - 列: `ADD` / `DROP COLUMN`・`NOT NULL`・既定値。
+  - 列: `ADD` / `DROP COLUMN`・`NOT NULL`・既定値・identity。PostgreSQL と同じくパーティションと継承先にも反映します。
   - ビューとマテリアライズドビュー。
-  - 索引。
+  - 索引と、`BEFORE INSERT` トリガ（INSERT が省いた列を埋め得る）。
 - **SQL** は次から読みます。
   - Rust: `sqlx::query*` 呼び出しの第 1 引数。文字列リテラル、リテラルだけの `concat!`、
     リテラルと `const` だけの `format!`、`const`（Rust と同じくレキシカルに解決する）が対象です。
@@ -215,6 +215,8 @@ tenants = "テナント台帳そのもの"
 
 - `QueryBuilder` で組み立てる SQL と、その他のマクロの中の SQL は見えません。
   `--list-dynamic` で呼び出し箇所を一覧でき、`injection/dynamic-sql` が報告します。
+- migration で作らない表（拡張機能の表、アプリが実行時に作る一時表）は `schema/unknown-table` で報告されます。
+  その検査を止めるか、該当する SQL を allow してください。
 - 外部キーを辿った伝播は、意図して認めていません。`AND m.tenant_id = t.tenant_id` と明示してください。
 - 行番号は、デコード後の文字列の改行で数えます。`\` による行継続や `concat!` を使うと、リテラルの先頭行を指します。
 - 入力は今のところ Rust（sqlx）のソースと `.sql` ファイルです。他の言語は今後対応します。

@@ -143,7 +143,7 @@ these rules only warn by default.
 | Rule | What it reports | Default |
 |---|---|---|
 | `performance/leading-wildcard-like` | `LIKE '%…'` / `ILIKE '_…'`, unless a `pg_trgm` GIN/GiST index covers the column | warn |
-| `performance/function-on-indexed-column` | `lower(col) = …` or `col::date = …` where `col` has an index but no index on that expression exists | warn |
+| `performance/function-on-indexed-column` | `lower(col) = …` or a cast to a date or time type (`col::date = …`) where `col` has an index but no index on that expression exists | warn |
 | `performance/unindexed-filter` | A table filtered only on columns that no index starts with. A partial index whose predicate reads a filter column counts as usable, and so do join columns. | warn |
 
 ### `injection`: SQL built at runtime
@@ -154,8 +154,8 @@ these rules only warn by default.
 | `injection/dynamic-sql` | SQL built at runtime in another way (a variable, a function result), which cannot be checked | warn |
 
 A `format!` whose placeholders are all literals or `const`s, such as
-`format!("SELECT {COLUMNS} FROM users WHERE id = $1")`, is not reported. It is turned back into SQL
-and checked by the other packs like any literal query.
+`format!("SELECT {COLUMNS} FROM users WHERE id = $1")`, is not reported, and neither is an immutable
+`let` holding one. It is turned back into SQL and checked by the other packs like any literal query.
 
 ## Usage
 
@@ -195,9 +195,10 @@ tenants = "the tenant registry itself"
 
 - **Schema** comes from your migrations:
   - tables: `CREATE TABLE`, `PARTITION OF`, `LIKE`, renames and `DROP TABLE`.
-  - columns: `ADD` / `DROP COLUMN`, `NOT NULL` and defaults.
+  - columns: `ADD` / `DROP COLUMN`, `NOT NULL`, defaults and identity, applied to partitions and
+    inheritance children as PostgreSQL does.
   - views and materialized views.
-  - indexes.
+  - indexes, and `BEFORE INSERT` triggers (which may fill columns an INSERT omits).
 - **SQL** comes from
   - Rust: the first argument of `sqlx::query*` calls. That can be a string literal, a `concat!` of
     literals, a `format!` of literals and `const`s, or a `const` (resolved lexically, like Rust).
@@ -225,6 +226,8 @@ tenants = "the tenant registry itself"
 
 - SQL built with `QueryBuilder`, and SQL inside other macro invocations, is not visible.
   `--list-dynamic` lists the call sites, and `injection/dynamic-sql` reports them.
+- Tables that migrations do not create (extension tables, temporary tables created by the
+  application) are reported by `schema/unknown-table`. Turn the rule off, or allow those queries.
 - Propagation through foreign keys is intentionally not accepted. Write
   `AND m.tenant_id = t.tenant_id` explicitly.
 - Line numbers count newlines in the decoded string. With `\` line continuations or `concat!`, they
