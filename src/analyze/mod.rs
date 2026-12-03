@@ -1,4 +1,6 @@
-//! Checks a single SQL statement (scope rules, `scope/*`).
+//! Checks a single SQL statement. This module holds the scope pack (`scope/*`, below); the other
+//! packs are in `general` (safety, correctness), `schema_rules` and `performance`. The injection
+//! pack works on the source, in `runner`.
 //!
 //! | Rule | Description |
 //! |---|---|
