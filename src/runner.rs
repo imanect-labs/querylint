@@ -1,6 +1,6 @@
 //! Reads the config, builds the schema from migrations, and checks all SQL in the sources.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -10,6 +10,7 @@ use crate::extract::{allow_reason, extract, line_comments, querylint_allow, SqlS
 use crate::message::{Lang, Warning};
 use crate::rules::{Rule, Severities, Severity};
 use crate::schema::{Schema, ScopeSpec};
+use crate::sqlfile;
 
 /// Config file (TOML). Paths are relative to the repository root.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -150,20 +151,39 @@ pub fn scan(root: &Path, cfg: &Config) -> Result<Report, String> {
         severities: &severities,
     };
     let listing = String::from_utf8_lossy(&out.stdout);
-    for path in listing
-        .lines()
-        .filter(|p| Path::new(p).extension().is_some_and(|e| e == "rs"))
-    {
-        if cfg.skip_test_files && is_test_path(path) {
-            continue;
+    let migrations = normalize(&cfg.migrations);
+    for path in listing.lines() {
+        let ext = Path::new(path).extension().and_then(|e| e.to_str());
+        match ext {
+            Some("rs") if !(cfg.skip_test_files && is_test_path(path)) => {
+                let src = read(root, path)?;
+                scan_file(path, &src, &checker, &mut report);
+            }
+            // Migrations define the schema; they are not application queries.
+            Some("sql") if !Path::new(path).starts_with(&migrations) => {
+                let src = read(root, path)?;
+                scan_sql_file(path, &src, &checker, &mut report);
+            }
+            _ => {}
         }
-        let src = std::fs::read_to_string(root.join(path)).map_err(|e| format!("{path}: {e}"))?;
-        scan_file(path, &src, &checker, &mut report);
     }
     Ok(report)
 }
 
-/// Checks one file and appends the results to `report`.
+/// A relative path without `.` components (`./migrations/` → `migrations`), comparable with the
+/// paths `git ls-files` prints.
+fn normalize(path: &str) -> std::path::PathBuf {
+    Path::new(path)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect()
+}
+
+fn read(root: &Path, path: &str) -> Result<String, String> {
+    std::fs::read_to_string(root.join(path)).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Checks one Rust file and appends the results to `report`.
 pub fn scan_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Report) {
     report.files += 1;
     let x = match extract(src) {
@@ -188,33 +208,74 @@ pub fn scan_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Repo
         .collect();
     calls.sort_unstable();
     for site in &x.sites {
-        report.sites += 1;
-        let fp = fingerprint(&site.sql);
-        for f in check(&site.sql, checker.schema, checker.scopes) {
-            let severity = checker.severities.of(f.rule);
-            if severity == Severity::Off {
-                continue;
-            }
-            if allowed(&comments, &calls, site, &f, checker.scopes) {
-                report.allowed += 1;
-                continue;
-            }
-            let (line, snippet) = position(site, f.location);
-            report.violations.push(Violation {
-                path: path.to_string(),
-                line,
-                severity,
-                entry: Entry {
-                    path: path.to_string(),
-                    scope: f.scope.clone(),
-                    rule: f.rule,
-                    table: f.table.clone(),
-                    fingerprint: fp.clone(),
-                },
-                finding: f,
-                snippet,
-            });
+        let near: Vec<&str> = rust_allow_ranges(&calls, site)
+            .iter()
+            .flat_map(|&(a, b)| (a.max(1)..=b).filter_map(|n| comments.get(&n)))
+            .map(String::as_str)
+            .collect();
+        check_site(path, site, &near, checker, report);
+    }
+}
+
+/// Checks one `.sql` file (one query per statement) and appends the results to `report`. A file
+/// that cannot be split into statements is checked as one query, so it fails as a parse error
+/// (fail closed) instead of being skipped.
+pub fn scan_sql_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Report) {
+    report.files += 1;
+    let statements = sqlfile::split(src).unwrap_or_else(|_| {
+        vec![sqlfile::Statement {
+            sql: src.to_string(),
+            start_line: 1,
+            code_line: 1,
+            comments: Vec::new(),
+        }]
+    });
+    for st in &statements {
+        let site = SqlSite {
+            call_line: st.code_line,
+            sql_line: st.start_line,
+            via_const: false,
+            sql: st.sql.clone(),
+        };
+        let comments: Vec<&str> = st.comments.iter().map(String::as_str).collect();
+        check_site(path, &site, &comments, checker, report);
+    }
+}
+
+/// Checks one query and records its findings.
+fn check_site(
+    path: &str,
+    site: &SqlSite,
+    comments: &[&str],
+    checker: &Checker<'_>,
+    report: &mut Report,
+) {
+    report.sites += 1;
+    let fp = fingerprint(&site.sql);
+    for f in check(&site.sql, checker.schema, checker.scopes) {
+        let severity = checker.severities.of(f.rule);
+        if severity == Severity::Off {
+            continue;
         }
+        if allowed(comments, &f, checker.scopes) {
+            report.allowed += 1;
+            continue;
+        }
+        let (line, snippet) = position(site, f.location);
+        report.violations.push(Violation {
+            path: path.to_string(),
+            line,
+            severity,
+            entry: Entry {
+                path: path.to_string(),
+                scope: f.scope.clone(),
+                rule: f.rule,
+                table: f.table.clone(),
+                fingerprint: fp.clone(),
+            },
+            finding: f,
+            snippet,
+        });
     }
 }
 
@@ -229,13 +290,7 @@ pub fn scan_file(path: &str, src: &str, checker: &Checker<'_>, report: &mut Repo
 /// - From 3 lines before the call to the call's line
 /// - If the literal starts on a line after the call, from the call's line to the literal's starting line
 /// - If it refers to a `const`, from 3 lines before its definition to the definition's line (annotations on that SQL itself)
-fn allowed(
-    comments: &HashMap<usize, String>,
-    calls: &[usize],
-    site: &SqlSite,
-    finding: &Finding,
-    scopes: &[ScopeSpec],
-) -> bool {
+fn allowed(comments: &[&str], finding: &Finding, scopes: &[ScopeSpec]) -> bool {
     let markers: Vec<&str> = scopes
         .iter()
         .filter(|s| {
@@ -249,6 +304,11 @@ fn allowed(
             || querylint_allow(comment)
                 .is_some_and(|rules| rules.iter().any(|r| finding.rule.matches(r)))
     };
+    comments.iter().any(|c| allows(c))
+}
+
+/// The lines searched for allow comments on a Rust call (see [`allowed`]).
+fn rust_allow_ranges(calls: &[usize], site: &SqlSite) -> Vec<(usize, usize)> {
     // The line after the nearest call above `line` (1 if none).
     let floor = |line: usize| {
         calls
@@ -265,8 +325,6 @@ fn allowed(
         ranges.push((site.call_line, site.sql_line));
     }
     ranges
-        .iter()
-        .any(|&(a, b)| (a.max(1)..=b).any(|n| comments.get(&n).is_some_and(|l| allows(l))))
 }
 
 /// The source line of a finding, and the line of SQL containing its location.
@@ -426,6 +484,90 @@ mod tests {
         m.insert("scope".to_string(), Severity::Off);
         let r = scan("a.rs", src, &only_scope(m));
         assert_eq!((r.violations.len(), r.allowed), (0, 0));
+    }
+
+    #[test]
+    fn sql_files_report_lines_and_honour_sql_comments() {
+        let (schema, scopes) = (schema(), scopes());
+        let severities = only_scope(BTreeMap::new());
+        let checker = Checker {
+            schema: &schema,
+            scopes: &scopes,
+            severities: &severities,
+        };
+        let src = "-- name: ok :one\nSELECT id FROM t WHERE tenant_id = $1;\n\n-- name: leak :many\nSELECT id\nFROM t;\n-- querylint: allow(scope) nightly report\nSELECT count(*) FROM t;\nSELECT 1 FROM t; -- tenant-sql: allow(trailing comment of this statement)\nDELETE FROM t;\n";
+        let mut r = Report::default();
+        scan_sql_file("queries/users.sql", src, &checker, &mut r);
+        assert_eq!((r.files, r.sites), (1, 5));
+        // An allow comment covers the statement below it, or the statement on its own line
+        // (trailing); it never carries over to the next statement (`DELETE FROM t`).
+        let lines: Vec<usize> = r.violations.iter().map(|v| v.line).collect();
+        assert_eq!(lines, vec![6, 10], "{:?}", r.violations);
+        assert_eq!(r.allowed, 2);
+        assert_eq!(r.violations[0].snippet, "FROM t");
+        let mut r = Report::default();
+        scan_sql_file("bad.sql", "SELECT 'unterminated", &checker, &mut r);
+        assert_eq!(r.warnings.len() + r.violations.len(), 1, "{r:?}");
+    }
+
+    #[test]
+    fn sql_allow_comments_belong_to_one_statement() {
+        let (schema, scopes) = (schema(), scopes());
+        let severities = Severities::default();
+        let checker = Checker {
+            schema: &schema,
+            scopes: &scopes,
+            severities: &severities,
+        };
+        let run = |src: &str| {
+            let mut r = Report::default();
+            scan_sql_file("q.sql", src, &checker, &mut r);
+            let rules: Vec<(usize, Rule)> = r
+                .violations
+                .iter()
+                .map(|v| (v.line, v.finding.rule))
+                .collect();
+            (r.allowed, rules)
+        };
+        // A trailing comment belongs to the statement it ends, not to the first one on the line.
+        let (allowed, v) =
+            run("DELETE FROM t WHERE tenant_id = $1 AND id = $2; DELETE FROM t; -- querylint: allow(safety, scope) purge\n");
+        assert_eq!((allowed, v), (2, vec![]));
+        let (_, v) =
+            run("DELETE FROM t; SELECT 1; -- querylint: allow(safety, scope) for the select\n");
+        assert!(v.contains(&(1, Rule::SafetyDeleteWithoutWhere)), "{v:?}");
+        // A block comment needs a reason too.
+        let (allowed, v) = run("/* querylint: allow(safety) */\nDELETE FROM t;\n");
+        assert_eq!(allowed, 0);
+        assert!(v.contains(&(2, Rule::SafetyDeleteWithoutWhere)), "{v:?}");
+        // Two comments on one line: neither hides the other.
+        let (allowed, _) =
+            run("/* querylint: allow(safety, scope) purge */ /* x */\nDELETE FROM t;\n");
+        assert_eq!(allowed, 2);
+    }
+
+    #[test]
+    fn unsplittable_sql_files_fail_closed() {
+        let (schema, scopes) = (schema(), scopes());
+        let severities = Severities::default();
+        let checker = Checker {
+            schema: &schema,
+            scopes: &scopes,
+            severities: &severities,
+        };
+        let mut r = Report::default();
+        scan_sql_file(
+            "a.sql",
+            "DELETE FROM t;\nDROP TABLE t;\nSELECT $$oops\n",
+            &checker,
+            &mut r,
+        );
+        assert!(
+            r.violations
+                .iter()
+                .any(|v| v.finding.rule == Rule::ParseError && v.severity == Severity::Error),
+            "{r:?}"
+        );
     }
 
     #[test]

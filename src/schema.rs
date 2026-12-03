@@ -185,6 +185,12 @@ impl Schema {
         let Some(name) = field(body, "relation").map(relname) else {
             return;
         };
+        // `CREATE TABLE IF NOT EXISTS` on an existing table is a no-op in PostgreSQL.
+        if body.get("if_not_exists").and_then(Value::as_bool) == Some(true)
+            && self.tables.contains_key(&name)
+        {
+            return;
+        }
         let mut cols: Vec<String> = Vec::new();
         let mut not_null: BTreeSet<String> = BTreeSet::new();
         // PARTITION OF / INHERITS inherit the parent's columns (and their NOT NULL constraints).
@@ -237,6 +243,12 @@ impl Schema {
                 ast::AT_ADD_COLUMN => {
                     if let Some(def) = field(cmd, "def").and_then(|d| node_of(d, "ColumnDef")) {
                         let col = text(def, "colname").to_lowercase();
+                        // `ADD COLUMN IF NOT EXISTS` on an existing column is a no-op.
+                        let skip = cmd.get("missing_ok").and_then(Value::as_bool) == Some(true)
+                            && self.has_column(&name, &col) == Some(true);
+                        if skip {
+                            continue;
+                        }
                         if column_not_null(def) {
                             self.set_not_null(&name, &col);
                         }
@@ -418,6 +430,20 @@ mod tests {
         }
         let s = schema("CREATE TABLE d (v text); ALTER TABLE d RENAME TO e;");
         assert_eq!(s.is_not_null("e", "v"), Some(false));
+    }
+
+    #[test]
+    fn if_not_exists_ddl_is_skipped_when_the_object_exists() {
+        let s = schema(
+            "CREATE TABLE t (id int, x int);
+             CREATE TABLE IF NOT EXISTS t (id int NOT NULL, y int);
+             ALTER TABLE t ADD COLUMN IF NOT EXISTS x int NOT NULL;",
+        );
+        assert_eq!(s.is_not_null("t", "id"), Some(false));
+        assert_eq!(s.is_not_null("t", "x"), Some(false));
+        assert_eq!(s.has_column("t", "y"), Some(false));
+        let s = schema("CREATE TABLE IF NOT EXISTS n (id int NOT NULL);");
+        assert_eq!(s.is_not_null("n", "id"), Some(true));
     }
 
     #[test]

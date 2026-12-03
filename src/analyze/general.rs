@@ -1,11 +1,13 @@
 //! Rules that do not depend on scopes: the safety pack (`safety/*`) and the correctness pack
 //! (`correctness/*`). They run once per SQL string, over the whole syntax tree.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use super::level::conjuncts;
 use super::Finding;
-use crate::ast::{self, field, int, list, location, node, node_of, sval, svals, text};
+use crate::ast::{self, field, int, list, location, node, node_of, svals, text};
 use crate::message::Msg;
 use crate::rules::Rule;
 use crate::schema::{relname, Schema};
@@ -14,12 +16,15 @@ use crate::schema::{relname, Schema};
 pub(super) fn check_general(tree: &Value, schema: &Schema) -> Vec<Finding> {
     let mut g = General {
         schema,
+        cte_names: HashSet::new(),
         out: Vec::new(),
     };
     for raw in list(tree, "stmts") {
         let Some(stmt) = field(raw, "stmt") else {
             continue;
         };
+        g.cte_names.clear();
+        collect_cte_names(stmt, &mut g.cte_names);
         // Only the statement's own result order matters to the application; LIMIT inside a
         // subquery (an existence check, a capped count) is usually intentional.
         if let Some(("SelectStmt", body)) = node(stmt) {
@@ -32,6 +37,9 @@ pub(super) fn check_general(tree: &Value, schema: &Schema) -> Vec<Finding> {
 
 struct General<'a> {
     schema: &'a Schema,
+    /// CTE names of the current statement: a CTE named like a table shadows it, so the table's
+    /// schema says nothing about it.
+    cte_names: HashSet<String>,
     out: Vec<Finding>,
 }
 
@@ -99,6 +107,16 @@ impl General<'_> {
                     Msg::TruncateAny { tables },
                 );
             }
+            "DropdbStmt"
+            | "DropTableSpaceStmt"
+            | "DropSubscriptionStmt"
+            | "DropRoleStmt"
+            | "DropOwnedStmt"
+            | "DropUserMappingStmt" => {
+                let names = drop_names(body);
+                let first = names.first().cloned().unwrap_or_default();
+                self.report(Rule::SafetyDrop, &first, None, Msg::Drop { names });
+            }
             "DropStmt" => {
                 let names: Vec<String> = list(body, "objects")
                     .iter()
@@ -112,7 +130,10 @@ impl General<'_> {
                 self.report(Rule::SafetyDrop, &first, None, Msg::Drop { names });
             }
             "AExpr" => self.null_comparison(body),
-            "BoolExpr" if int(body, "boolop") == ast::BOOL_NOT => self.not_in_subquery(body),
+            "BoolExpr" if int(body, "boolop") == ast::BOOL_NOT => {
+                self.not_in_subquery(body);
+                self.negated_in_list(body);
+            }
             _ => {}
         }
     }
@@ -147,6 +168,27 @@ impl General<'_> {
         }
     }
 
+    /// `NOT (x IN (..., NULL))`: the same trap as `x NOT IN (..., NULL)`, written differently.
+    fn negated_in_list(&mut self, b: &Value) {
+        let [arg] = list(b, "args") else {
+            return;
+        };
+        let Some(e) = node_of(arg, "AExpr") else {
+            return;
+        };
+        let is_in = int(e, "kind") == AEXPR_IN
+            && svals(list(e, "name")).is_some_and(|n| n.last() == Some(&"="));
+        let has_null = field(e, "rexpr")
+            .and_then(|r| node_of(r, "List"))
+            .is_some_and(|l| list(l, "items").iter().any(is_null_const));
+        if is_in && has_null {
+            let msg = Msg::NullComparison {
+                op: "NOT (... IN (..., NULL))".into(),
+            };
+            self.report(Rule::CorrectnessNullComparison, "", location(e), msg);
+        }
+    }
+
     /// `x NOT IN (SELECT col ...)` unless `col` is known to be NOT NULL (from the schema, or an
     /// `col IS NOT NULL` condition in the subquery).
     fn not_in_subquery(&mut self, b: &Value) {
@@ -164,16 +206,18 @@ impl General<'_> {
             return;
         };
         let column = selected_column(sub);
-        if let Some((table, col)) = &column {
-            let known = table
+        if let Some(sel) = &column {
+            let known = sel
+                .table
                 .as_deref()
-                .and_then(|t| self.schema.is_not_null(t, col));
-            if known == Some(true) || filters_not_null(sub, col) {
+                .filter(|t| !self.cte_names.contains(*t))
+                .and_then(|t| self.schema.is_not_null(t, &sel.col));
+            if known == Some(true) || filters_not_null(sub, sel) {
                 return;
             }
         }
         let msg = Msg::NotInSubquery {
-            column: column.map(|(_, c)| c),
+            column: column.map(|s| s.col),
         };
         self.report(Rule::CorrectnessNotInSubquery, "", location(link), msg);
     }
@@ -201,7 +245,11 @@ impl General<'_> {
 /// `AEXPR_IN` (`IN` / `NOT IN` with a list).
 const AEXPR_IN: i64 = 7;
 
+/// `NULL`, also through casts (`NULL::int`, `CAST(NULL AS int)`).
 fn is_null_const(v: &Value) -> bool {
+    if let Some(cast) = node_of(v, "TypeCast") {
+        return field(cast, "arg").is_some_and(is_null_const);
+    }
     node_of(v, "AConst").is_some_and(|c| c.get("isnull").and_then(Value::as_bool) == Some(true))
 }
 
@@ -212,8 +260,18 @@ fn is_int_const(v: &Value, n: i64) -> bool {
         .is_some_and(|i| int(i, "ival") == n)
 }
 
-/// The single column a subquery selects: (its table if resolvable, column name).
-fn selected_column(sub: &Value) -> Option<(Option<String>, String)> {
+/// The single column a subquery selects.
+struct Selected {
+    /// The qualifier as written (`a` in `a.x`).
+    qual: Option<String>,
+    col: String,
+    /// The table, when it can be resolved.
+    table: Option<String>,
+    /// The alias of the only FROM item, when there is exactly one plain table.
+    only_alias: Option<String>,
+}
+
+fn selected_column(sub: &Value) -> Option<Selected> {
     let [target] = list(sub, "target_list") else {
         return None;
     };
@@ -237,24 +295,95 @@ fn selected_column(sub: &Value) -> Option<(Option<String>, String)> {
             (alias, table)
         })
         .collect();
+    let single = list(sub, "from_clause").len() == 1;
     let table = match (&qual, tables.as_slice()) {
         (Some(q), ts) => ts.iter().find(|(a, _)| a == q).map(|(_, t)| t.clone()),
-        (None, [(_, t)]) if list(sub, "from_clause").len() == 1 => Some(t.clone()),
+        (None, [(_, t)]) if single => Some(t.clone()),
         _ => None,
     };
-    Some((table, col))
+    let only_alias = match tables.as_slice() {
+        [(a, _)] if single => Some(a.clone()),
+        _ => None,
+    };
+    Some(Selected {
+        qual,
+        col,
+        table,
+        only_alias,
+    })
 }
 
-/// Whether the subquery's WHERE has `col IS NOT NULL` as a top-level AND term.
-fn filters_not_null(sub: &Value, col: &str) -> bool {
+/// Whether the subquery's WHERE has `<the selected column> IS NOT NULL` as a top-level AND term.
+/// The qualifiers must agree: `b.x IS NOT NULL` says nothing about `a.x`. A bare and a qualified
+/// name only match when the FROM clause is a single table with that alias.
+fn filters_not_null(sub: &Value, sel: &Selected) -> bool {
     conjuncts(field(sub, "where_clause")).iter().any(|c| {
-        node_of(c, "NullTest").is_some_and(|t| {
-            int(t, "nulltesttype") == ast::NULLTEST_IS_NOT_NULL
-                && field(t, "arg")
-                    .and_then(|a| node_of(a, "ColumnRef"))
-                    .and_then(|r| list(r, "fields").last())
-                    .and_then(sval)
-                    .is_some_and(|f| f.eq_ignore_ascii_case(col))
-        })
+        let Some(t) = node_of(c, "NullTest") else {
+            return false;
+        };
+        if int(t, "nulltesttype") != ast::NULLTEST_IS_NOT_NULL {
+            return false;
+        }
+        let Some(fields) = field(t, "arg")
+            .and_then(|a| node_of(a, "ColumnRef"))
+            .and_then(|r| svals(list(r, "fields")))
+        else {
+            return false;
+        };
+        let fields: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
+        let (qual, col) = match fields.as_slice() {
+            [col] => (None, col.as_str()),
+            [.., q, col] => (Some(q.as_str()), col.as_str()),
+            [] => return false,
+        };
+        if col != sel.col {
+            return false;
+        }
+        match (qual, sel.qual.as_deref()) {
+            (a, b) if a == b => true,
+            (Some(q), None) | (None, Some(q)) => sel.only_alias.as_deref() == Some(q),
+            _ => false,
+        }
     })
+}
+
+/// The names a non-table DROP statement removes (database, role, tablespace, ...).
+fn drop_names(body: &Value) -> Vec<String> {
+    let mut names: Vec<String> = ["dbname", "tablespacename", "subname", "servername"]
+        .iter()
+        .map(|k| text(body, k))
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    let roles = list(body, "roles")
+        .iter()
+        .filter_map(|r| node_of(r, "RoleSpec"))
+        .chain(field(body, "user"));
+    names.extend(
+        roles
+            .map(|r| text(r, "rolename"))
+            .filter(|n| !n.is_empty())
+            .map(str::to_string),
+    );
+    names
+}
+
+/// Collects every CTE name in the statement.
+fn collect_cte_names(v: &Value, out: &mut HashSet<String>) {
+    match v {
+        Value::Object(m) => {
+            if let Some(cte) = m.get("CommonTableExpr") {
+                out.insert(text(cte, "ctename").to_lowercase());
+            }
+            for child in m.values() {
+                collect_cte_names(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                collect_cte_names(child, out);
+            }
+        }
+        _ => {}
+    }
 }

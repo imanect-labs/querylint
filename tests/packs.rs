@@ -171,3 +171,51 @@ fn findings_have_locations_where_possible() {
     assert_eq!(f[0].location, sql.find("users"));
     assert_eq!(f[0].table, "users");
 }
+
+// ---- Misses found by independent review (regression tests) ----
+
+#[test]
+fn every_drop_statement_is_reported() {
+    for sql in [
+        "DROP DATABASE prod",
+        "DROP ROLE app",
+        "DROP OWNED BY app",
+        "DROP TABLESPACE ts",
+        "DROP SUBSCRIPTION sub",
+        "DROP USER MAPPING FOR app SERVER s",
+    ] {
+        ng(sql, Rule::SafetyDrop);
+    }
+}
+
+#[test]
+fn casted_nulls_and_negated_in_lists() {
+    ng(
+        "SELECT id FROM users WHERE manager_id = NULL::uuid",
+        Rule::CorrectnessNullComparison,
+    );
+    ng(
+        "SELECT id FROM users WHERE manager_id = CAST(NULL AS uuid)",
+        Rule::CorrectnessNullComparison,
+    );
+    ng(
+        "SELECT id FROM users WHERE NOT (id IN ($1, NULL))",
+        Rule::CorrectnessNullComparison,
+    );
+}
+
+#[test]
+fn not_null_proof_must_be_about_the_selected_column() {
+    // `b.manager_id IS NOT NULL` says nothing about `a.manager_id`.
+    ng(
+        "SELECT id FROM users WHERE id NOT IN (SELECT a.manager_id FROM users a, users b WHERE b.manager_id IS NOT NULL)",
+        Rule::CorrectnessNotInSubquery,
+    );
+    ok("SELECT id FROM users WHERE id NOT IN (SELECT a.manager_id FROM users a WHERE a.manager_id IS NOT NULL)");
+    ok("SELECT id FROM users WHERE id NOT IN (SELECT a.manager_id FROM users a WHERE manager_id IS NOT NULL)");
+    // A CTE named like a table shadows it: the table's NOT NULL columns say nothing.
+    ng(
+        "WITH users AS (SELECT NULL::uuid AS id) SELECT 1 FROM teams WHERE lead_id NOT IN (SELECT id FROM users)",
+        Rule::CorrectnessNotInSubquery,
+    );
+}

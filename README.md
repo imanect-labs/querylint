@@ -120,7 +120,7 @@ querylint --config querylint.toml
 
 ```toml
 migrations = "migrations"          # *.sql, applied in file-name order
-sources = ["src/*.rs"]             # git pathspecs of Rust sources
+sources = ["src/*.rs", "queries/*.sql"]  # git pathspecs: Rust sources and/or .sql query files
 baseline = "querylint-baseline.json"
 # lang = "ja"                      # output language (en / ja)
 
@@ -139,9 +139,15 @@ tenants = "the tenant registry itself"
 
 - **Schema** comes from your migrations: `CREATE TABLE`, `ADD` / `DROP COLUMN`, renames,
   `DROP TABLE`, `PARTITION OF`, `LIKE`.
-- **SQL** comes from the first argument of `sqlx::query*` calls: string literals, `concat!` of
-  literals, and `const`s (resolved lexically, like Rust). `#[cfg(test)]`, `#[test]` and test files
-  are skipped.
+- **SQL** comes from
+  - Rust: the first argument of `sqlx::query*` calls: string literals, `concat!` of literals, and
+    `const`s (resolved lexically, like Rust). `#[cfg(test)]`, `#[test]` and test files are skipped.
+  - `.sql` files (for example sqlc query files): every statement, split with PostgreSQL's own
+    scanner. Files under `migrations` are schema, not queries, and are not linted. Use `$1`-style
+    placeholders; allow comments are SQL comments (`-- querylint: allow(<rule>) <reason>`, or
+    `/* ... */`), on the lines just above the statement or after its `;` on the same line. A
+    comment belongs to one statement only. A file PostgreSQL cannot split is reported as
+    `syntax/parse-error`.
 - **Exceptions** are explicit: a line comment within the three lines above the call, either
   `// querylint: allow(<rule or pack>[, ...]) <reason>` for any rule, or a scope's own
   `// <allow_marker>: allow(<reason>)` for that scope's rules. A reason is required, and comments
@@ -160,7 +166,9 @@ tenants = "the tenant registry itself"
   `AND m.tenant_id = t.tenant_id` explicitly.
 - Line numbers count newlines in the decoded string; with `\` line continuations or `concat!` they
   point at the literal's first line.
-- Only Rust + sqlx sources today. Plain `.sql` files and other languages are planned.
+- Inputs are Rust (sqlx) sources and `.sql` files today; other languages are planned. Named
+  parameters of query generators (sqlc's `sqlc.arg(x)` / `@x`) are not recognized as bound values
+  yet.
 
 ## License
 

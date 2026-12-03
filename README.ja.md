@@ -118,8 +118,14 @@ querylint --config querylint.toml
 
 - **スキーマ**は migration から求めます（`CREATE TABLE`・`ADD` / `DROP COLUMN`・名前の変更・`DROP TABLE`・
   `PARTITION OF`・`LIKE`）。
-- **SQL** は `sqlx::query*` の第 1 引数（文字列リテラル・リテラルだけの `concat!`・`const`。`const` は Rust と
-  同じく内側の定義を優先）から取り出します。`#[cfg(test)]`・`#[test]`・テスト用ファイルは飛ばします。
+- **SQL** の取り出し元:
+  - Rust: `sqlx::query*` の第 1 引数（文字列リテラル・リテラルだけの `concat!`・`const`。`const` は Rust と
+    同じく内側の定義を優先）。`#[cfg(test)]`・`#[test]`・テスト用ファイルは飛ばします。
+  - `.sql` ファイル（sqlc のクエリファイルなど）: PostgreSQL のスキャナで文に分け、各文を検査します。
+    `migrations` の下はスキーマなので検査しません。プレースホルダは `$1` 形式で書き、注記は SQL のコメント
+    （`-- querylint: allow(<規則>) <理由>` か `/* ... */`）を文のすぐ上の行か、文の `;` の後ろ（同じ行）に書きます。
+    1 つのコメントは 1 つの文にだけ効きます。PostgreSQL が文に分けられないファイルは `syntax/parse-error` になります。
+  - `sources` には git の pathspec で `src/*.rs`・`queries/*.sql` のように並べます。
 - **例外**は明示します。呼び出しの直前 3 行以内に、どの検査にも使える
   `// querylint: allow(<規則 ID かパック名>[, ...]) <理由>` か、スコープの検査ならそのスコープの
   `// <allow_marker>: allow(<理由>)` を書きます（理由必須。直前の別の呼び出しより上のコメントは数えない）。
@@ -134,7 +140,8 @@ querylint --config querylint.toml
   （`--list-dynamic` で位置を出せます）。
 - 外部キーによる伝播は意図的に認めません。`AND m.tenant_id = t.tenant_id` を明示してください。
 - 行番号は文字列中の改行から数えます。`\` で行を継いだ文字列や `concat!` ではリテラルの開始行を指します。
-- 対応しているのは今は Rust（sqlx）だけです。生の `.sql` ファイルと他の言語は予定しています。
+- 入力は今は Rust（sqlx）と `.sql` ファイルです。他の言語は予定しています。クエリ生成ツールの名前付き
+  パラメータ（sqlc の `sqlc.arg(x)` / `@x`）は、まだ束縛済みの値として扱いません。
 
 ## ライセンス
 
