@@ -8,8 +8,7 @@ repository = "https://github.com/imanect-labs/querylint"
 readme = "README.md"
 keywords = ["sql", "postgresql", "lint", "security", "multi-tenant"]
 categories = ["development-tools", "command-line-utilities", "database"]
-# Not published yet (pre-release). Remove when the first release is cut.
-publish = false
+exclude = [".github/", "CLAUDE.md"]
 
 [[bin]]
 name = "querylint"

@@ -8,8 +8,8 @@ querylint は、アプリが PostgreSQL に送る SQL を **PostgreSQL 本体の
 （[libpg_query](https://github.com/pganalyze/libpg_query)）で読み、**migration** からスキーマを知り、
 データベースに繋がずに「その SQL が何をするか」を検査します。
 
-> **状態: 公開前（0.1 を準備中）。** 最初の検査群（テナント・認可のスコープ）は、実運用中のマルチテナントの
-> コードベース（SQL 約 950 本）のために作り、そこで検証しました。0.1 までに設定や出力は変わる可能性があります。
+> **状態: 0.1（初期リリース）。** 検査は実運用中のマルチテナントのコードベース（SQL 約 950 本）のために作り、
+> そこで検証しました。設定や出力は今後も変わり得ますが、検査 ID は変えません。
 
 ## なぜ必要か
 
@@ -106,7 +106,8 @@ querylint が示せるのは**条件があること**までです。`$1` に何�
 ## 使い方
 
 ```bash
-cargo install --git https://github.com/imanect-labs/querylint
+cargo install querylint --locked
+# 開発中の最新版: cargo install --git https://github.com/imanect-labs/querylint --locked
 querylint --config querylint.toml
 #   --lang en|ja       出力の言語（既定: 設定の lang → 環境変数 LC_ALL / LANG → 英語）
 #   --all              ベースラインを無視して全指摘を出す（0 で終わる）
