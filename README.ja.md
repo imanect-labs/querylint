@@ -5,15 +5,51 @@
 **アプリケーションのコードに埋め込まれた PostgreSQL の SQL を、意味まで読んで検査するリンタ。**
 
 querylint は、アプリが PostgreSQL に送る SQL を **PostgreSQL 本体のパーサ**
-（[libpg_query](https://github.com/pganalyze/libpg_query)）で読み、**migration** からスキーマを知り、
-データベースに繋がずに「その SQL が何をするか」を検査します。
+（[libpg_query](https://github.com/pganalyze/libpg_query)）で読みます。スキーマは **migration** から読み取り、
+データベースに繋がずに「その SQL が何を意味するか」を検査します。型検査・テスト・コードレビューでは見落としやすい誤りを拾います。
 
-> **状態: 0.1（初期リリース）。** 検査は実運用中のマルチテナントのコードベース（SQL 約 950 本）のために作り、
-> そこで検証しました。設定や出力は今後も変わり得ますが、検査 ID は変えません。
+```text
+src/billing.rs:42: error[scope/missing-predicate] (tenant): 表 `invoices` の参照に `tenant_id` = <パラメータ> の条件が無い（…）
+src/users.rs:17: error[schema/unknown-column]: 表 `users` に列 `emial` は無い
+src/admin.rs:88: error[safety/delete-without-where]: 表 `sessions` の DELETE に WHERE が無い（全行が消える）
+src/search.rs:31: warning[performance/leading-wildcard-like]: `name` の LIKE パターンがワイルドカードで始まるため B-tree 索引が使えない（…）
+src/report.rs:55: error[injection/format-sql]: `format!` で値を埋め込んで SQL を組み立てている。値はバインド引数（$1, ...）で渡す（…）
+```
 
-## なぜ必要か
+> **状態: 0.2。** 検査は、実運用中のコードベース（migration 約 170 本、SQL 約 1,100 本）のために作り、そこで検証しています。
+> 設定や出力は今後も変わり得ますが、検査 ID は変えません。
 
-マルチテナントのアプリは 1 つのデータベースを共有します。すべての SQL が「誰の行か」を絞らなければなりません。
+## 何を検出するか
+
+検査は **パック** に分かれています。どのパックも既定で有効で、パックごとに重さを変えたり止めたりできます。
+
+| パック | 検出するもの | 例 |
+|---|---|---|
+| [`scope`](#scope-認可スコープ) | 他のテナント（や組織、ユーザー）の行を読み書きできてしまう SQL | `SELECT * FROM documents WHERE id = $1` |
+| [`schema`](#schema-スキーマとの食い違い) | 存在しない表・列、`NOT NULL` 違反になる INSERT | `SELECT emial FROM users` |
+| [`safety`](#safety-破壊的な文) | アプリのコードにある破壊的な文 | `DELETE FROM sessions` |
+| [`correctness`](#correctness-黙って誤った結果を返す) | 動くが黙って誤った結果を返す SQL | `WHERE deleted_at = NULL` |
+| [`performance`](#performance-索引が使えない条件) | 索引が使えない条件 | `WHERE lower(email) = $1` |
+| [`injection`](#injection-実行時に組み立てる-sql) | 値を文字列に埋め込んで組み立てる SQL | `query(&format!("… WHERE name = '{name}'"))` |
+
+各検査には変わらない ID（`<パック>/<名前>`）があります。重さは検査ごと・パックごとに設定できます。
+個々の SQL は、理由を必ず書く allow コメントで除外できます（[使い方](#使い方)）。
+`syntax/parse-error` は、PostgreSQL のパーサが受け付けない SQL を報告します。
+
+## 他の SQL ツールとの違い
+
+| ツール | 見るもの |
+|---|---|
+| SQLFluff, sqruff | SQL の書き方（スタイル・整形） |
+| squawk | migration を安全に流せるか（ロック・テーブル書き換え） |
+| sqlx のコンパイル時検査 | 稼働中の DB に対して、SQL の型が合うか |
+| **querylint** | SQL が **何を意味するか**（認可スコープ・スキーマ・事故・黙った誤り・索引・注入）を、DB 無しでアプリのコードから検査する |
+
+## 検査
+
+### `scope`: 認可スコープ
+
+1 つのデータベースを複数のテナントで共有するアプリでは、すべての SQL が「誰の行か」を絞らなければなりません。
 
 ```sql
 SELECT * FROM documents WHERE tenant_id = $1 AND id = $2   -- 正しい
@@ -21,132 +57,178 @@ SELECT * FROM documents WHERE id = $2                      -- 他社の文書も
 SELECT * FROM documents WHERE tenant_id = $1 OR id = $2    -- これも読める
 ```
 
-`tenant_id` という文字列を探すだけの検査は 3 つとも通します。querylint は通しません。**表の参照ごとに**
-（FROM・JOIN・CTE・サブクエリ・LATERAL、SELECT・UPDATE・DELETE）、スコープ列がパラメータに等しいことを
-構文木から示せなければ報告します。
+`tenant_id` の文字列検索では 3 つとも通ってしまいます。querylint は **すべての表参照**
+（SELECT・UPDATE・DELETE の FROM・JOIN・CTE・サブクエリ・LATERAL）について、スコープ列が束縛された引数と等しいことを
+構文木から証明し、証明できなければ報告します。
 
-| SQL | 判定 |
+スコープは設定で決めるので、複数持てます。テナント（`tenant_id`）、テナント内の組織（`org`）など、
+「誰の行か」を表す列なら何でも構いません。スキーマにその列を持つ表が、そのスコープの対象になります。
+スコープを 1 つも設定しなければ、このパックは何もしません。
+
+| 検査 | 報告するもの | 既定 |
+|---|---|---|
+| `scope/missing-predicate` | スコープ対象の表の参照に、トップレベルの `AND` の等式として `スコープ列 = <束縛値>` が無い | error |
+| `scope/insert-unbound` | スコープ対象の表への INSERT で、スコープ列に束縛値を入れていない | error |
+| `scope/column-write` | スコープ列を書き換えている（UPDATE の SET、ON CONFLICT DO UPDATE の SET） | error |
+| `scope/conflict-target` | ON CONFLICT DO UPDATE の競合先にスコープ列が無い（他スコープの行を上書きし得る） | error |
+| `scope/truncate` | スコープ対象の表の TRUNCATE | error |
+| `scope/unsupported` | 解析できない位置・構文でスコープ対象の表を参照している（MERGE・LOCK・NATURAL JOIN・実表への列別名・PL/pgSQL の本体）。安全側に倒して報告する | error |
+
+| SQL | 結果 |
 |---|---|
-| `... WHERE tenant_id = $1` / `... AND id = $2` | 許可 |
-| `... WHERE id = $2` | 報告 |
-| `... WHERE tenant_id = $1 OR id = $2` | 報告（`OR` の下は条件とみなさない） |
+| `... WHERE tenant_id = $1 AND id = $2` | 正しい |
+| `... WHERE tenant_id = $1 OR id = $2` | 報告（`OR` の下の条件は数えない） |
 | `... WHERE tenant_id != $1` / `IS NOT NULL` / `= ANY($1)` / `= 'acme'` | 報告 |
-| `users u JOIN orders o ON u.id = o.user_id WHERE u.tenant_id = $1` | 報告（`orders` に条件が無い） |
-| `... ON ... AND o.tenant_id = u.tenant_id WHERE u.tenant_id = $1` | 許可（等式で伝播） |
-| `... WHERE tenant_id = $1 AND id IN (SELECT user_id FROM orders)` | 報告（サブクエリは独立に判定） |
+| `users u JOIN orders o ON u.id = o.user_id WHERE u.tenant_id = $1` | 報告（`orders` が絞られていない） |
+| `... ON ... AND o.tenant_id = u.tenant_id WHERE u.tenant_id = $1` | 正しい（等式で伝わる） |
+| `... WHERE tenant_id = $1 AND id IN (SELECT user_id FROM orders)` | 報告（サブクエリはそれぞれ独立に判定する） |
 
-## 他の SQL ツールとの違い
+*束縛値* は次のいずれかです。
 
-| ツール | 見ているもの |
-|---|---|
-| SQLFluff・sqruff | SQL の書き方（スタイル・整形） |
-| squawk | migration を安全に流せるか（ロック・書き換え） |
-| sqlx（コンパイル時検査） | 型が合うか（本物のデータベースが要る） |
-| **querylint** | アプリ内の SQL が**何をするか**（認可のスコープ・事故・黙って間違う結果）。データベース不要 |
+- 引数。引数側のキャストは構いませんが、`tenant_id::varchar(1)` のような列側のキャストは認めません。
+- 設定したアンカー関数（`current_tenant()` など）。
+- それ自体が束縛された、外側のクエリ階層の列（相関サブクエリ・LATERAL）。
+- 束縛値だけを出力する導出表の列。
 
-## 検査
+再帰 CTE は最大不動点で判定します。querylint が証明するのは **条件があること** までです。
+アプリが `$1` に何を入れるかは分からないので、実行時にも強制してください（PostgreSQL の行レベルセキュリティなど）。
 
-検査にはそれぞれ変わらない ID（`<パック>/<名前>`）があります。重さは検査ごと・パックごとに設定でき、
-正当な例外は注記で外せます（[使い方](#使い方)）。
+### `schema`: スキーマとの食い違い
 
-| 規則 | 内容 |
-|---|---|
-| `syntax/parse-error` | PostgreSQL のパーサが受け付けない SQL |
+コンパイルもレビューも通り、初めて実行したときに失敗する SQL です。
 
-### スコープ（`scope/*`）
-
-スコープは設定で決めます。テナント（`tenant_id`）、テナント内の組織（`org`）など、「行が誰のものか」を
-表す列なら何でも扱えます。その列を持つ表がスコープ表になります。
-
-| 規則 | 内容 |
-|---|---|
-| `scope/unsupported` | 解析できない位置・構文（MERGE・LOCK・NATURAL JOIN・実表の列エイリアス・PL/pgSQL の本体）でスコープ表を参照している（fail-closed） |
-| `scope/missing-predicate` | スコープ表の参照に、トップレベルの `AND` の等式として `スコープ列 = <束縛済みの値>` が無い |
-| `scope/insert-unbound` | スコープ表への INSERT が、スコープ列に束縛済みの値を入れていない |
-| `scope/column-write` | スコープ列を書き換えている（UPDATE の SET・ON CONFLICT DO UPDATE の SET） |
-| `scope/conflict-target` | ON CONFLICT DO UPDATE の衝突対象にスコープ列が無い（別スコープの行を上書きし得る） |
-| `scope/truncate` | スコープ表の TRUNCATE |
-
-**束縛済みの値**は、パラメータ（パラメータ側のキャストは可。`tenant_id::varchar(1)` のような列側のキャストは
-不可）、設定した関数（例 `current_tenant()`）、外側の階層で束縛済みの列（相関サブクエリ・LATERAL）、
-束縛済みの値だけを出す派生表の列のいずれかです。再帰 CTE は最大不動点で判定します。
-
-querylint が示せるのは**条件があること**までです。`$1` に何を入れたかは見ないので、実行時の仕組み
-（PostgreSQL の行レベルセキュリティなど）と組み合わせてください。
-
-### 事故防止（`safety/*`）
-
-テナントに関係なく起きる事故を防ぎます。
-
-| 規則 | 内容 | 既定 |
+| 検査 | 報告するもの | 既定 |
 |---|---|---|
-| `safety/delete-without-where` | WHERE の無い `DELETE`（全行が消える） | error |
-| `safety/update-without-where` | WHERE の無い `UPDATE`（全行が書き換わる） | error |
-| `safety/truncate` | アプリのコードの `TRUNCATE` | error |
-| `safety/drop` | アプリのコードの `DROP` | error |
+| `schema/unknown-table` | どの migration でも作られていない表 | error |
+| `schema/unknown-column` | 表に無い列 | error |
+| `schema/insert-missing-not-null` | 列を並べた INSERT が、既定値の無い `NOT NULL` 列を省いている | error |
 
-### 正しさの罠（`correctness/*`）
+列は、どの表の列かが確実な場所でだけ報告します。
 
-動くが、黙って間違った結果を返す SQL です。
+- INSERT の列リストと UPDATE の SET 先。
+- 別名が 1 つの表だけを指す `別名.列`。
+- ON CONFLICT の `excluded.列`。
+- 単一表の文の、修飾の無い列。
 
-| 規則 | 内容 | 既定 |
+ビュー・CTE・他スキーマ・`pg_*` カタログは、未知として報告しません。スキーマを読み取れなかったときは、このパックは何もしません。
+
+### `safety`: 破壊的な文
+
+| 検査 | 報告するもの | 既定 |
 |---|---|---|
-| `correctness/null-comparison` | `x = NULL`・`x <> NULL`・`x NOT IN (..., NULL)`（決して真にならない） | error |
-| `correctness/not-in-subquery` | `NOT IN (SELECT col ...)` で `col` が NOT NULL と分からない（スキーマか `IS NOT NULL` の条件で判定）。NULL が 1 つあると 0 件になる | warn |
-| `correctness/limit-without-order` | 最上位の `LIMIT` / `OFFSET` に `ORDER BY` が無い（`LIMIT 1` だけのものと `FOR UPDATE` のキューは除く） | warn |
+| `safety/delete-without-where` | `WHERE` の無い `DELETE`（全行が消える） | error |
+| `safety/update-without-where` | `WHERE` の無い `UPDATE`（全行が変わる） | error |
+| `safety/truncate` | アプリのコードにある `TRUNCATE` | error |
+| `safety/drop` | アプリのコードにある `DROP` | error |
 
-## 今後の検査（予定）
+### `correctness`: 黙って誤った結果を返す
 
-| 分類 | 例 | 何が起きるか |
+| 検査 | 報告するもの | 既定 |
 |---|---|---|
-| スキーマ照合 | 存在しない表・列、NOT NULL の列を入れ忘れた INSERT | 本番で初めてエラーになる |
-| 性能 | インデックスの無い列での絞り込み、`LIKE '%x'`、インデックス列を関数で包む | 遅いクエリ |
-| インジェクション | 値を埋め込んで組み立てた SQL | SQL インジェクション |
+| `correctness/null-comparison` | `x = NULL`・`x <> NULL`・`x NOT IN (..., NULL)`。決して真にならない | error |
+| `correctness/not-in-subquery` | `NOT IN (SELECT col ...)` で、`col` が `NOT NULL` と分からない（スキーマか `IS NOT NULL` 条件で分かれば報告しない）。NULL が 1 つでも混じると 0 件になる | warn |
+| `correctness/limit-without-order` | トップレベルの `LIMIT` / `OFFSET` に `ORDER BY` が無い。`LIMIT 1` 単独と `FOR UPDATE` のキューは除く | warn |
+
+### `performance`: 索引が使えない条件
+
+索引は migration から読み取ります（CREATE INDEX・PRIMARY KEY・UNIQUE。部分索引と式索引を含む）。
+全件走査が問題になるかは表の大きさ次第で、リンタからは見えないため、既定では警告だけにしています。
+
+| 検査 | 報告するもの | 既定 |
+|---|---|---|
+| `performance/leading-wildcard-like` | `LIKE '%…'` / `ILIKE '_…'`。`pg_trgm` の GIN/GiST 索引がその列にあれば報告しない | warn |
+| `performance/function-on-indexed-column` | 索引のある `col` を `lower(col) = …` や日付・時刻型へのキャスト（`col::date = …`）で包んでおり、その式の索引が無い | warn |
+| `performance/unindexed-filter` | 絞り込みに使う列のどれでも始まる索引が無い。条件にその列を読む部分索引や、結合列の索引は使えるものとして数える | warn |
+
+### `injection`: 実行時に組み立てる SQL
+
+| 検査 | 報告するもの | 既定 |
+|---|---|---|
+| `injection/format-sql` | 値を埋め込む `format!` で SQL を組み立てている（直接、または `let` で束縛した変数経由）。値はバインド引数で渡す | error |
+| `injection/dynamic-sql` | その他の方法で実行時に組み立てた SQL（変数・関数の戻り値）。検査できない | warn |
+
+`format!("SELECT {COLUMNS} FROM users WHERE id = $1")` のように、埋め込む値がすべてリテラルか `const` の `format!` は
+報告しません（それを保持する不変の `let` も同じ）。SQL に復元し、リテラルの SQL と同じく他のパックで検査します。
 
 ## 使い方
 
 ```bash
 cargo install querylint --locked
-# 開発中の最新版: cargo install --git https://github.com/imanect-labs/querylint --locked
+# 開発中の最新版:
+# cargo install --git https://github.com/imanect-labs/querylint --locked
 querylint --config querylint.toml
-#   --lang en|ja       出力の言語（既定: 設定の lang → 環境変数 LC_ALL / LANG → 英語）
-#   --all              ベースラインを無視して全指摘を出す（0 で終わる）
-#   --update-baseline  今の指摘でベースラインを書き直す
-#   --list-dynamic     静的に検査できない動的 SQL（format!・QueryBuilder）の位置を出す
+#   --lang en|ja       出力言語（既定: 設定の `lang`、次に LC_ALL / LANG、どちらも無ければ英語）
+#   --all              ベースラインを無視してすべての検出を表示する（終了コード 0）
+#   --update-baseline  現在の検出でベースラインを書き直す
+#   --list-dynamic     実行時に組み立てるため検査できない SQL を一覧する
 ```
 
-設定（`querylint.toml`）の例は [README.md](README.md#usage) を参照してください。
+`querylint.toml`:
 
-- **スキーマ**は migration から求めます（`CREATE TABLE`・`ADD` / `DROP COLUMN`・名前の変更・`DROP TABLE`・
-  `PARTITION OF`・`LIKE`）。
-- **SQL** の取り出し元:
-  - Rust: `sqlx::query*` の第 1 引数（文字列リテラル・リテラルだけの `concat!`・`const`。`const` は Rust と
-    同じく内側の定義を優先）。`#[cfg(test)]`・`#[test]`・テスト用ファイルは飛ばします。
-  - `.sql` ファイル（sqlc のクエリファイルなど）: PostgreSQL のスキャナで文に分け、各文を検査します。
-    `migrations` の下はスキーマなので検査しません。プレースホルダは `$1` 形式で書き、注記は SQL のコメント
-    （`-- querylint: allow(<規則>) <理由>` か `/* ... */`）を文のすぐ上の行か、文の `;` の後ろ（同じ行）に書きます。
-    1 つのコメントは 1 つの文にだけ効きます。PostgreSQL が文に分けられないファイルは `syntax/parse-error` になります。
-  - `sources` には git の pathspec で `src/*.rs`・`queries/*.sql` のように並べます。
-- **例外**は明示します。呼び出しの直前 3 行以内に、どの検査にも使える
-  `// querylint: allow(<規則 ID かパック名>[, ...]) <理由>` か、スコープの検査ならそのスコープの
-  `// <allow_marker>: allow(<理由>)` を書きます（理由必須。直前の別の呼び出しより上のコメントは数えない）。
-- **重さ**（`[rules]` で設定）: `error` は CI を落とし（ベースラインにあれば除く）、`warn` は毎回表示するが
-  落とさずベースラインにも入れない。`off` は検査しない。言語は設定の `lang = "ja"` か `--lang ja` で選べます。
-- **ベースライン**: 既存の `error` の指摘（ファイル・スコープ・規則・表・SQL の指紋）を記録し、CI は**新しい指摘**と、
-  直したのに一覧に残っている指摘でだけ落ちます（ラチェット）。
+```toml
+migrations = "migrations"                # *.sql をファイル名順に適用する
+sources = ["src/*.rs", "queries/*.sql"]  # git の pathspec。Rust のソースと .sql のクエリファイル
+baseline = "querylint-baseline.json"
+# lang = "ja"                            # 出力言語（en / ja）
 
-## 既知の限界
+[rules]                                  # off / warn / error。検査 ID かパック名で指定する
+"performance" = "off"
+"safety/truncate" = "warn"
 
-- 実行時に組み立てる SQL（`format!`・`QueryBuilder`）とマクロ呼び出しの中の SQL は見えません
-  （`--list-dynamic` で位置を出せます）。
-- 外部キーによる伝播は意図的に認めません。`AND m.tenant_id = t.tenant_id` を明示してください。
-- 行番号は文字列中の改行から数えます。`\` で行を継いだ文字列や `concat!` ではリテラルの開始行を指します。
-- 入力は今は Rust（sqlx）と `.sql` ファイルです。他の言語は予定しています。クエリ生成ツールの名前付き
-  パラメータ（sqlc の `sqlc.arg(x)` / `@x`）は、まだ束縛済みの値として扱いません。
+# 任意: scope パックを使うにはスコープを 1 つ以上設定する。
+[[scope]]
+name = "tenant"
+columns = ["tenant_id"]            # この列を持つ表がこのスコープの対象になる
+allow_marker = "tenant-sql"        # `// tenant-sql: allow(<理由>)` で個別に除外する
+anchor_functions = ["current_tenant"]
+
+[scope.exclude_tables]
+tenants = "テナント台帳そのもの"
+```
+
+- **スキーマ** は migration から読み取ります。
+  - 表: `CREATE TABLE`・`PARTITION OF`・`LIKE`・名前の変更・`DROP TABLE`。
+  - 列: `ADD` / `DROP COLUMN`・`NOT NULL`・既定値・identity。PostgreSQL と同じくパーティションと継承先にも反映します。
+  - ビューとマテリアライズドビュー。
+  - 索引と、`BEFORE INSERT` トリガ（INSERT が省いた列を埋め得る）。
+- **SQL** は次から読みます。
+  - Rust: `sqlx::query*` 呼び出しの第 1 引数。文字列リテラル、リテラルだけの `concat!`、
+    リテラルと `const` だけの `format!`、`const`（Rust と同じくレキシカルに解決する）が対象です。
+    `#[cfg(test)]`・`#[test]`・テストファイルは読みません。
+  - `.sql` ファイル（sqlc のクエリファイルなど）: すべての文を検査します。文の区切りは PostgreSQL 自身のスキャナで判定します。
+    `migrations` 配下はクエリではなくスキーマなので検査しません。引数は `$1` 形式で書いてください。
+    PostgreSQL が区切れないファイルは `syntax/parse-error` として報告します。
+- **除外** は明示的に書き、理由を必ず添えます。
+  - Rust では、呼び出しの 3 行上までに行コメントを書きます。どの検査にも使える
+    `// querylint: allow(<検査 ID かパック名>[, ...]) <理由>` か、そのスコープの検査だけに効く
+    `// <allow_marker>: allow(<理由>)` です。1 つ前の呼び出しより上のコメントは数えません。
+  - `.sql` ファイルでは SQL のコメント（`-- ...` か `/* ... */`）を、文のすぐ上の行か、同じ行の `;` の後に書きます。
+    1 つのコメントは 1 つの文にだけ効きます。
+- **重さ**:
+  - `error` はベースラインに無ければ実行を失敗させます。
+  - `warn` は毎回表示しますが、失敗させず、ベースラインにも入りません。
+  - `off` はその検査を止めます。
+- **ベースライン**: 既存の `error` の検出を、ファイル・スコープ・検査・表・SQL の指紋で記録します。
+  CI は **新しい** 検出と、直ったのにベースラインに残っている検出でだけ失敗します（ラチェット）。
+
+## 制限
+
+- `QueryBuilder` で組み立てる SQL と、その他のマクロの中の SQL は見えません。
+  `--list-dynamic` で呼び出し箇所を一覧でき、`injection/dynamic-sql` が報告します。
+- migration で作らない表（拡張機能の表、アプリが実行時に作る一時表）は `schema/unknown-table` で報告されます。
+  その検査を止めるか、該当する SQL を allow してください。
+- 外部キーを辿った伝播は、意図して認めていません。`AND m.tenant_id = t.tenant_id` と明示してください。
+- 行番号は、デコード後の文字列の改行で数えます。`\` による行継続や `concat!` を使うと、リテラルの先頭行を指します。
+- 入力は今のところ Rust（sqlx）のソースと `.sql` ファイルです。他の言語は今後対応します。
+  クエリ生成ツールの名前付き引数（sqlc の `sqlc.arg(x)` / `@x`）は、まだ束縛値として認識しません。
+
+## 変更履歴
+
+[CHANGELOG.md](CHANGELOG.md) を参照してください。
 
 ## ライセンス
 
-[Apache License 2.0](LICENSE-APACHE) と [MIT License](LICENSE-MIT) のどちらかを選んで使えます。
+[Apache License, Version 2.0](LICENSE-APACHE) と [MIT license](LICENSE-MIT) のどちらかを選んで利用できます。
 
-明示的に別の意思表示をしない限り、querylint に取り込むために提出された貢献（Apache-2.0 の定義による）は、
-追加の条件なしに上記のデュアルライセンスで提供されるものとします。
+明示しない限り、querylint に取り込むことを意図して提出された貢献は、Apache-2.0 の定義に従い、追加の条件なしに上記の
+デュアルライセンスで提供されるものとします。

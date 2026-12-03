@@ -1,11 +1,15 @@
-//! A linter that statically checks SQL scope conditions (tenant, org, etc.) on the PostgreSQL syntax tree.
+//! A semantic linter for PostgreSQL queries embedded in application code.
 //!
-//! Rather than asking "does the string `tenant_id` appear", it decides **whether the syntax shows that each reference to a scoped table
-//! returns only rows whose scope column equals a bound value** (rules in [`analyze`]). Anything that cannot be shown
-//! is reported fail-closed. Legitimate exceptions are suppressed with annotations; existing findings go in a baseline so only new ones fail.
+//! SQL is parsed with PostgreSQL's own parser and checked against the schema learned from
+//! migrations, by rule packs: authorization scope (`scope/*`: for each reference to a scoped table,
+//! whether the syntax shows that only rows whose scope column equals a bound value are returned,
+//! fail-closed), schema mismatches (`schema/*`), destructive statements (`safety/*`), silently
+//! wrong results (`correctness/*`), predicates that cannot use an index (`performance/*`) and SQL
+//! built at runtime (`injection/*`). Legitimate exceptions are suppressed with annotations;
+//! existing findings go in a baseline so only new ones fail.
 //!
 //! Layout:
-//! - [`schema`] — derives scoped tables from migrations
+//! - [`schema`] — learns tables, columns, defaults, views and indexes from migrations
 //! - [`analyze`] — checks a single SQL statement (the language-independent core)
 //! - [`extract`] — extracts SQL from Rust (sqlx) source
 //! - [`baseline`] — ratchet over existing findings

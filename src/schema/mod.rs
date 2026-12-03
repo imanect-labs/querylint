@@ -1,7 +1,7 @@
 //! The schema learned from migrations: tables (columns, NOT NULL, defaults, indexes) and views,
 //! plus scope definitions.
 //!
-//! Migrations are parsed with pg_query and applied in order (see [`ddl`]). Tables are never listed
+//! Migrations are parsed with pg_query and applied in order (see the `ddl` module). Tables are never listed
 //! by hand, so new tables are checked automatically. Dynamic DDL inside `DO $$ … $$` cannot be read.
 
 mod ddl;

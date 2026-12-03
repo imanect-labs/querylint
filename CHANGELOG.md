@@ -6,6 +6,32 @@ All notable changes to querylint are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
+querylint is now a general semantic linter: three new rule packs join scope, safety and
+correctness.
+
+### Added
+
+- Schema pack (`schema/*`): unknown tables, unknown columns (reported only where the table is
+  certain), and INSERTs that omit a NOT NULL column without a default. The schema model now also
+  learns column defaults and identity, views, materialized views, indexes (method, operator
+  class, expression keys, partial-index predicates) and BEFORE INSERT triggers, and applies
+  column and index changes to partitions and inheritance children.
+- Performance pack (`performance/*`, warn by default): LIKE patterns with a leading wildcard
+  (unless a pg_trgm index covers the column), functions or casts around an indexed column without
+  a matching expression index, and tables filtered only on columns no index starts with.
+- Injection pack (`injection/*`): SQL built with a `format!` that interpolates values (error) and
+  other SQL built at runtime (warn). Their baseline fingerprint is the call's source text.
+- A `format!` whose placeholders are all literals or `const`s, directly or through an immutable
+  `let`, is recovered as SQL and checked like a literal.
+
+### Changed
+
+- The README presents every rule pack, not only authorization scope.
+- `extract::Extracted::dynamic` is now a list of `DynamicSite` (line, end line, whether it is an
+  interpolating `format!`), and `schema::Index` has a `predicate` field.
+
 ## [0.1.0] - 2026-12-03
 
 First public release.
@@ -25,5 +51,6 @@ First public release.
   reason (`querylint: allow(<rule>) <reason>`), and a ratchet baseline.
 - English (default) and Japanese output.
 
-[Unreleased]: https://github.com/imanect-labs/querylint/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/imanect-labs/querylint/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/imanect-labs/querylint/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/imanect-labs/querylint/releases/tag/v0.1.0
